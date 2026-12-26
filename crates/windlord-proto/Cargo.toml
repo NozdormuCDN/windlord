@@ -1,0 +1,18 @@
+[package]
+name = "windlord-proto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = ["std"]
+alloc = []
+std = ["alloc", "windlord-simd/std"]
+
+[dependencies]
+windlord-simd = { workspace = true, default-features = false }
+windlord-prob = { workspace = true, default-features = false, features = ["simd"] }
+
+[lints]
+workspace = true

@@ -1,0 +1,17 @@
+[package]
+name = "windlord-netsim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+windlord-simd = { workspace = true }
+windlord-prob = { workspace = true }
+windlord-proto = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+
+[lints]
+workspace = true

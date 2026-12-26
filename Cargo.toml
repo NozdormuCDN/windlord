@@ -1,0 +1,61 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/windlord-simd",
+    "crates/windlord-prob",
+    "crates/windlord-proto",
+    "crates/windlord-netsim",
+    "crates/windlord-tokio",
+    "crates/windlord-quinn",
+    "crates/xtask",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/NozdormuCDN/windlord"
+
+[workspace.dependencies]
+windlord-simd = { path = "crates/windlord-simd" }
+windlord-prob = { path = "crates/windlord-prob" }
+windlord-proto = { path = "crates/windlord-proto" }
+
+bytes = "1.12"
+quinn-proto = { version = "0.11.19", default-features = false }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sha2 = "0.10.9"
+socket2 = { version = "0.6", features = ["all"] }
+tokio = { version = "1.54", default-features = false, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+doc_markdown = "allow"
+similar_names = "allow"
+too_many_lines = "allow"
+cast_possible_truncation = "allow"
+cast_possible_wrap = "allow"
+cast_sign_loss = "allow"
+cast_precision_loss = "allow"
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+struct_excessive_bools = "allow"
+fn_params_excessive_bools = "allow"
+missing_errors_doc = "allow"
+too_many_arguments = "allow"
+result_unit_err = "allow"
+collapsible_if = "allow"
+manual_midpoint = "allow"
+float_cmp = "allow"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
