@@ -5,7 +5,7 @@ use crate::prob::{CongestionAlgo, CongestionController, RttSnapshot};
 use crate::proto::config::EngineConfig;
 use crate::proto::pool::PacketPool;
 use crate::proto::recv_asm::RecvAssembler;
-use crate::proto::send_win::{RackAckInfo, SendWindowSoA};
+use crate::proto::send_win::{AckReleaseSummary, RackAckInfo, SEG_RTO_PROBE, SendWindowSoA};
 use crate::proto::wire::{
     SSCP_ACK_PKT_MAX, SSCP_HDR_LEN, SscpFlags, SscpHeader, SscpSackBlock, seq_geq, seq_gt, seq_leq,
     seq_lt,
@@ -179,8 +179,6 @@ pub struct Stream {
     /// Timestamp when `rtt_base` was recorded.
     pub rtt_base_ts: u64,
     rtt_sample: u32,
-    rtt_updated: bool,
-    rtt_echo_pkt_id: u32,
 
     /// Next allowed paced transmit tick.
     pub pacing_next_time: u64,
@@ -268,8 +266,6 @@ impl Stream {
             rtt_base: 0,
             rtt_base_ts: 0,
             rtt_sample: 0,
-            rtt_updated: false,
-            rtt_echo_pkt_id: 0,
             pacing_next_time: now,
             pacing_frac_q32: 0,
             ack_pending: 0,
@@ -398,14 +394,10 @@ impl Stream {
         if data.is_empty() {
             return Ok(0);
         }
-        let in_flight_seq = self.snd_nxt.wrapping_sub(self.snd_una);
-        if in_flight_seq >= self.snd_wnd {
-            return Err(());
-        }
         if !self.enqueue(data, cfg.mss(), cfg, pool) {
             return Err(());
         }
-        self.output_run(false, cfg, pool, now, sink);
+        self.output_run(cfg, pool, now, sink);
         Ok(data.len())
     }
 
@@ -516,8 +508,7 @@ impl Stream {
                 self.on_timer_persist(cfg, pool, now, sink);
             }
             2 => {
-                self.timers.pacing = None;
-                self.output_run(true, cfg, pool, now, sink);
+                self.output_run(cfg, pool, now, sink);
                 self.tlp_arm(cfg, now);
             }
             3 => {
@@ -863,12 +854,12 @@ impl Stream {
         let Some(rel) = self.snd.tx_next_rel() else {
             return false;
         };
-        if self.flight >= self.cwnd() {
-            return false;
-        }
         let Some(seg) = self.snd.get(rel) else {
             return false;
         };
+        if self.flight >= self.cwnd() && seg.flags & SEG_RTO_PROBE == 0 {
+            return false;
+        }
         let end_seq = seg.seq.wrapping_add(u32::from(seg.len));
         !(seq_gt(end_seq, self.snd_nxt) && seg.seq.wrapping_sub(self.snd_una) >= self.snd_wnd)
     }
@@ -921,13 +912,12 @@ impl Stream {
 
     fn output_run<P: PacketPool, S: TxSink>(
         &mut self,
-        from_timer: bool,
         cfg: &EngineConfig,
         pool: &P,
         now: u64,
         sink: &mut S,
     ) {
-        if !from_timer && self.timers.pacing.is_none() && self.pacing_next_time < now {
+        if self.timers.pacing.is_none() && self.pacing_next_time < now {
             self.pacing_next_time = now;
             self.pacing_frac_q32 = 0;
             if self.flight == 0 {
@@ -1151,7 +1141,7 @@ impl Stream {
         }
         if self.rack_detect_loss(cfg, now) > 0 {
             self.enter_recovery(cfg, now);
-            self.output_run(false, cfg, pool, now, sink);
+            self.output_run(cfg, pool, now, sink);
             return;
         }
         if self.timers.rack.is_none()
@@ -1170,7 +1160,7 @@ impl Stream {
                         self.tlp_arm(cfg, now);
                     } else {
                         self.tlp_pending = true;
-                        self.output_run(false, cfg, pool, now, sink);
+                        self.output_run(cfg, pool, now, sink);
                     }
                 }
             }
@@ -1221,9 +1211,11 @@ impl Stream {
                     self.cleanup(pool);
                     return;
                 }
+                self.pacing_next_time = now;
+                self.pacing_frac_q32 = 0;
                 self.rto = self.rto.saturating_mul(2).min(cfg.rto_max());
                 self.timers.retrans = Some(now.saturating_add(u64::from(self.rto)));
-                self.output_run(false, cfg, pool, now, sink);
+                self.output_run(cfg, pool, now, sink);
             }
             StreamState::Closed => {}
         }
@@ -1442,32 +1434,13 @@ impl Stream {
         self.rcv_nxt = hdr.seq;
 
         if seq_gt(hdr.ack, self.snd_una) {
-            let rack = &mut self.rack;
-            let tc = self.timeout_count;
-            let rb = self.rtt_base;
-            let sr = self.srtt;
-            let sum = self
-                .snd
-                .ack_cumulative(hdr.ack, 0, pool, &mut self.flight, |info| {
-                    rack.update(info, tc, rb, sr, cfg, now);
-                });
-            self.cc.on_pkt_free(sum.released_work_q32);
-            self.snd_wmem = self.snd_wmem.saturating_sub(sum.delivered_bytes);
-            self.delivered_cnt = self.delivered_cnt.saturating_add(sum.delivered_segs);
-            if sum.delivered_segs > 0 {
-                self.cc.record_outcomes(sum.delivered_segs, 0);
-            }
+            self.confirm_ack(hdr.ack, None, None, cfg, pool, now);
             self.snd_una = hdr.ack;
             self.snd_nxt = hdr.ack;
-            if self.snd.is_empty() {
-                self.timers.rack = None;
-                self.timers.pacing = None;
-                self.rack.active = false;
-            }
         }
 
         if !self.snd.is_empty() {
-            self.output_run(false, cfg, pool, now, sink);
+            self.output_run(cfg, pool, now, sink);
         }
 
         if hdr.flags == SscpFlags::DATA {
@@ -1549,6 +1522,67 @@ impl Stream {
         }
     }
 
+    fn confirm_ack<P: PacketPool>(
+        &mut self,
+        ack: u32,
+        sack: Option<&SscpSackBlock>,
+        echo: Option<u32>,
+        cfg: &EngineConfig,
+        pool: &mut P,
+        now: u64,
+    ) -> (u32, bool) {
+        let mut on_rack = |info| {
+            self.rack
+                .update(info, self.timeout_count, self.rtt_base, self.srtt, cfg, now);
+        };
+        let id = echo.unwrap_or_default();
+        let cumulative = self
+            .snd
+            .ack_cumulative(ack, id, pool, &mut self.flight, &mut on_rack);
+        let (applied, selective) = if let Some(block) = sack {
+            self.snd.apply_sack(
+                block,
+                self.snd_nxt,
+                self.snd_pkt_seq,
+                id,
+                pool,
+                &mut self.flight,
+                on_rack,
+            )
+        } else {
+            (false, AckReleaseSummary::default())
+        };
+        let bytes = cumulative
+            .delivered_bytes
+            .saturating_add(selective.delivered_bytes);
+        let segs = cumulative
+            .delivered_segs
+            .saturating_add(selective.delivered_segs);
+        self.cc.on_pkt_free(
+            cumulative
+                .released_work_q32
+                .saturating_add(selective.released_work_q32),
+        );
+        self.snd_wmem = self.snd_wmem.saturating_sub(bytes);
+        self.delivered_cnt = self.delivered_cnt.saturating_add(segs);
+        if segs > 0 {
+            self.cc.record_outcomes(segs, 0);
+        }
+        if self.snd.is_empty() {
+            self.timers.rack = None;
+            self.timers.pacing = None;
+            self.rack.active = false;
+        }
+        let matched = cumulative.matched_flight.or(selective.matched_flight);
+        if let Some(flight) = matched.or_else(|| {
+            (echo == Some(0) && cumulative.last_clean_flight > 0)
+                .then_some(cumulative.last_clean_flight)
+        }) {
+            self.cc.on_sample(cfg.prob_params(), self.snap(now), flight);
+        }
+        (bytes, applied)
+    }
+
     fn est_handle_ack<P: PacketPool, S: TxSink>(
         &mut self,
         hdr: &SscpHeader,
@@ -1567,8 +1601,7 @@ impl Stream {
             return;
         }
 
-        self.rtt_updated = false;
-        self.rtt_echo_pkt_id = 0;
+        let mut echo = None;
         let in_window = !seq_lt(hdr.ack, self.snd_una) && !seq_gt(hdr.ack, self.snd_nxt);
         if in_window && hdr.flags().is_pure_ack() && hdr.time_val != 0 {
             let now32 = now as u32;
@@ -1579,8 +1612,7 @@ impl Stream {
             };
             if u64::from(sample) <= cfg.rtt_sample_max() {
                 self.rtt_sample = sample;
-                self.rtt_updated = true;
-                self.rtt_echo_pkt_id = hdr.pkt_id;
+                echo = Some(hdr.pkt_id);
                 self.update_rtt_base(cfg, now);
                 self.update_rtt(cfg, now);
             }
@@ -1591,73 +1623,13 @@ impl Stream {
             self.snd_una = hdr.ack;
             self.snd_wnd = hdr.wnd;
 
-            let rack = &mut self.rack;
-            let tc = self.timeout_count;
-            let rb = self.rtt_base;
-            let sr = self.srtt;
-            let sum = self.snd.ack_cumulative(
-                hdr.ack,
-                self.rtt_echo_pkt_id,
-                pool,
-                &mut self.flight,
-                |info| {
-                    rack.update(info, tc, rb, sr, cfg, now);
-                },
-            );
-            self.cc.on_pkt_free(sum.released_work_q32);
-            self.snd_wmem = self.snd_wmem.saturating_sub(sum.delivered_bytes);
-            self.delivered_cnt = self.delivered_cnt.saturating_add(sum.delivered_segs);
-            let mut delivered = sum.delivered_bytes;
-            let mut deliv_segs = sum.delivered_segs;
-
-            let mut matched_flight = sum.matched_flight;
-            if sum.echo_consumed {
-                self.rtt_echo_pkt_id = 0;
-                self.rtt_updated = false;
-            }
-            let last_clean_flight = sum.last_clean_flight;
-
-            let mut has_sack = false;
-            if (hdr.flags & SscpFlags::SACK) != 0 {
-                if let Some(sack) = SscpSackBlock::decode(ext) {
-                    let (applied, ssum) = self.snd.apply_sack(
-                        &sack,
-                        self.snd_nxt,
-                        self.snd_pkt_seq,
-                        self.rtt_echo_pkt_id,
-                        pool,
-                        &mut self.flight,
-                        |info| {
-                            rack.update(info, tc, rb, sr, cfg, now);
-                        },
-                    );
-                    has_sack = applied;
-                    self.cc.on_pkt_free(ssum.released_work_q32);
-                    self.snd_wmem = self.snd_wmem.saturating_sub(ssum.delivered_bytes);
-                    delivered = delivered.saturating_add(ssum.delivered_bytes);
-                    deliv_segs = deliv_segs.saturating_add(ssum.delivered_segs);
-                    self.delivered_cnt = self.delivered_cnt.saturating_add(ssum.delivered_segs);
-                    if ssum.echo_consumed {
-                        matched_flight = matched_flight.or(ssum.matched_flight);
-                        self.rtt_echo_pkt_id = 0;
-                        self.rtt_updated = false;
-                    }
-                }
-            }
-
-            if self.snd.is_empty() {
-                self.timers.rack = None;
-                self.timers.pacing = None;
-                self.rack.active = false;
-            }
-
-            if let Some(f) = matched_flight {
-                self.cc.on_sample(cfg.prob_params(), self.snap(now), f);
-            } else if self.rtt_echo_pkt_id == 0 && self.rtt_updated && last_clean_flight > 0 {
-                self.cc
-                    .on_sample(cfg.prob_params(), self.snap(now), last_clean_flight);
-                self.rtt_updated = false;
-            }
+            let sack = if hdr.flags().contains(SscpFlags::SACK) {
+                SscpSackBlock::decode(ext)
+            } else {
+                None
+            };
+            let (delivered, has_sack) =
+                self.confirm_ack(hdr.ack, sack.as_ref(), echo, cfg, pool, now);
 
             if seq_gt(self.snd_una, old_una) {
                 if self.fr_active && seq_geq(hdr.ack, self.recover_seq) {
@@ -1678,9 +1650,6 @@ impl Stream {
             if newly_lost > 0 {
                 self.enter_recovery(cfg, now);
             }
-            if deliv_segs > 0 {
-                self.cc.record_outcomes(deliv_segs, 0);
-            }
             if delivered > 0 {
                 self.cc.on_ack(
                     cfg.prob_params(),
@@ -1692,11 +1661,8 @@ impl Stream {
             }
         }
 
-        self.rtt_updated = false;
-        self.rtt_echo_pkt_id = 0;
-
         if !self.snd.is_empty() {
-            self.output_run(false, cfg, pool, now, sink);
+            self.output_run(cfg, pool, now, sink);
             self.tlp_arm(cfg, now);
         } else if self.close_pending.is_some() {
             self.send_fin(cfg, pool, now, sink);

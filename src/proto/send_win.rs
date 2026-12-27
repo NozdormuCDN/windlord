@@ -20,6 +20,7 @@ pub const SEG_RETRANSMITTED: u8 = RACK_FLAG_RETRANSMITTED;
 pub const SEG_SENT_ONCE: u8 = 1 << 2;
 /// Segment flag: already selectively confirmed by SACK (slot retained until `snd_una` passes).
 pub const SEG_SACKED: u8 = 1 << 3;
+pub(super) const SEG_RTO_PROBE: u8 = 1 << 4;
 
 /// Read-only view of a single segment slot inside [`SendWindowSoA`].
 #[derive(Clone, Copy, Debug)]
@@ -357,7 +358,7 @@ impl SendWindowSoA {
         }
         self.last_tx_time[i] = now;
         self.pacing_work_q32[i] = pacing_work_q32;
-        self.flags[i] |= SEG_IN_FLIGHT;
+        self.flags[i] = (self.flags[i] & !SEG_RTO_PROBE) | SEG_IN_FLIGHT;
         if self.tx_next_rel == rel {
             self.advance_tx_next(rel + 1);
         }
@@ -404,6 +405,47 @@ impl SendWindowSoA {
         None
     }
 
+    fn confirm<P: PacketPool>(
+        &mut self,
+        i: usize,
+        echo_pkt_id: u32,
+        pool: &mut P,
+        flight: &mut u32,
+        sum: &mut AckReleaseSummary,
+        check_reord: bool,
+        on_rack: &mut impl FnMut(RackAckInfo),
+    ) {
+        let flags = self.flags[i];
+        let len = u32::from(self.seg_len[i]);
+        if flags & SEG_IN_FLIGHT != 0 {
+            *flight = flight.saturating_sub(len);
+            sum.released_work_q32 = sum
+                .released_work_q32
+                .saturating_add(self.pacing_work_q32[i]);
+            self.pacing_work_q32[i] = 0;
+        }
+        self.flags[i] = (flags & !(SEG_IN_FLIGHT | SEG_RTO_PROBE)) | SEG_SACKED;
+        let handle = core::mem::replace(&mut self.handles[i], PoolHandle::NONE);
+        if handle.is_valid() {
+            pool.free(handle);
+        }
+        let retransmitted = flags & SEG_RETRANSMITTED != 0;
+        let tx_inflight = self.tx_inflight[i];
+        on_rack(RackAckInfo {
+            last_tx_time: self.last_tx_time[i],
+            end_seq: self.seq[i].wrapping_add(len),
+            retransmitted,
+            tx_inflight,
+            check_reord,
+        });
+        sum.delivered_bytes = sum.delivered_bytes.saturating_add(len);
+        sum.delivered_segs += 1;
+        if echo_pkt_id != 0 && self.pkt_id[i] == echo_pkt_id {
+            sum.echo_consumed = true;
+            sum.matched_flight = (!retransmitted && tx_inflight > 0).then_some(tx_inflight);
+        }
+    }
+
     /// Frees all segments whose `end_seq <= ack` cumulatively.
     pub fn ack_cumulative<P: PacketPool>(
         &mut self,
@@ -425,47 +467,11 @@ impl SendWindowSoA {
                 break;
             }
 
-            let flg = self.flags[i];
-            let already_sacked = (flg & SEG_SACKED) != 0;
-            let pkt_id = self.pkt_id[i];
-            let tx_inf = self.tx_inflight[i];
-            let last_tx = self.last_tx_time[i];
-            let is_rtx = (flg & SEG_RETRANSMITTED) != 0;
-
-            if (flg & SEG_IN_FLIGHT) != 0 {
-                *flight = flight.saturating_sub(seg_len);
-                sum.released_work_q32 = sum
-                    .released_work_q32
-                    .saturating_add(self.pacing_work_q32[i]);
-                self.pacing_work_q32[i] = 0;
-            }
-
-            if !already_sacked {
-                on_rack(RackAckInfo {
-                    last_tx_time: last_tx,
-                    end_seq,
-                    retransmitted: is_rtx,
-                    tx_inflight: tx_inf,
-                    check_reord: first,
-                });
+            if self.flags[i] & SEG_SACKED == 0 {
+                self.confirm(i, echo_pkt_id, pool, flight, &mut sum, first, &mut on_rack);
                 first = false;
-                sum.delivered_bytes = sum.delivered_bytes.saturating_add(seg_len);
-                sum.delivered_segs += 1;
-                if echo_pkt_id != 0 && pkt_id == echo_pkt_id {
-                    sum.echo_consumed = true;
-                    if !is_rtx && tx_inf > 0 {
-                        sum.matched_flight = Some(tx_inf);
-                    }
-                }
-                sum.last_clean_flight = if !is_rtx && tx_inf > 0 { tx_inf } else { 0 };
+                sum.last_clean_flight = self.tx_inflight[i];
             }
-
-            let h = self.handles[i];
-            if h.is_valid() {
-                pool.free(h);
-                self.handles[i] = PoolHandle::NONE;
-            }
-
             self.head = (self.head + 1) & (self.capacity() - 1);
             self.len -= 1;
             if self.tx_next_rel != usize::MAX {
@@ -524,44 +530,10 @@ impl SendWindowSoA {
                 continue;
             }
 
-            let seg_len = u32::from(self.seg_len[i]);
-            let end_seq = self.seq[i].wrapping_add(seg_len);
-            let tx_inf = self.tx_inflight[i];
-            let is_rtx = (flg & SEG_RETRANSMITTED) != 0;
-            let last_tx = self.last_tx_time[i];
-
-            if (flg & SEG_IN_FLIGHT) != 0 {
-                *flight = flight.saturating_sub(seg_len);
-                sum.released_work_q32 = sum
-                    .released_work_q32
-                    .saturating_add(self.pacing_work_q32[i]);
-                self.pacing_work_q32[i] = 0;
-            }
-            self.flags[i] = (flg & !SEG_IN_FLIGHT) | SEG_SACKED;
-            let h = self.handles[i];
-            if h.is_valid() {
-                pool.free(h);
-                self.handles[i] = PoolHandle::NONE;
-            }
+            self.confirm(i, echo_pkt_id, pool, flight, &mut sum, true, &mut on_rack);
             if self.tx_next_rel == r {
                 self.advance_tx_next(r + 1);
             }
-
-            if echo_pkt_id != 0 && pid == echo_pkt_id {
-                sum.echo_consumed = true;
-                if !is_rtx && tx_inf > 0 {
-                    sum.matched_flight = Some(tx_inf);
-                }
-            }
-            sum.delivered_bytes = sum.delivered_bytes.saturating_add(seg_len);
-            sum.delivered_segs += 1;
-            on_rack(RackAckInfo {
-                last_tx_time: last_tx,
-                end_seq,
-                retransmitted: is_rtx,
-                tx_inflight: tx_inf,
-                check_reord: true,
-            });
         }
         (true, sum)
     }
@@ -817,6 +789,12 @@ impl SendWindowSoA {
                 }
             }
             first = false;
+        }
+        if let Some(rel) = self.tx_next_rel() {
+            let i = self.idx(rel);
+            if self.flags[i] & SEG_SENT_ONCE != 0 {
+                self.flags[i] |= SEG_RTO_PROBE;
+            }
         }
         (marked, freed_bytes, freed_work)
     }
