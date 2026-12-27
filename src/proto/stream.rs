@@ -64,7 +64,7 @@ const CLOSE_TIMEOUT_S: u64 = 100;
 const KEEPALIVE_TIME_S: u64 = 7200;
 const KEEPALIVE_INTVL_S: u64 = 75;
 const KEEPALIVE_PROBES: u32 = 9;
-const MAX_MTU_BUF: usize = 9216;
+pub(crate) const MAX_MTU_BUF: usize = 9216;
 
 /// RFC 8985 RACK loss-detection state grouped for disjoint borrows inside [`Stream`].
 #[derive(Clone, Copy, Debug, Default)]
