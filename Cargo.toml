@@ -1,12 +1,55 @@
+[package]
+name = "windlord"
+description = "Pure fixed-point no_std zero-FPU SSCP-PROB congestion control engine, 6-ISA SIMD transport kernels, sans-IO UDP stack, and Quinn/Tokio adapters."
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/NozdormuCDN/windlord"
+readme = "README.md"
+keywords = ["congestion-control", "quic", "networking", "no-std", "simd"]
+categories = ["network-programming", "no-std"]
+exclude = ["crates/**", "ebpf/**", "target/**"]
+
+[lib]
+name = "windlord"
+path = "src/lib.rs"
+
+[[bin]]
+name = "windlord-udp"
+path = "src/bin/windlord-udp.rs"
+required-features = ["tokio"]
+
+[features]
+default = ["std", "simd", "proto"]
+alloc = []
+std = ["alloc"]
+simd = []
+proto = ["simd"]
+quinn = ["std", "dep:quinn-proto", "dep:serde"]
+tokio = ["std", "proto", "dep:bytes", "dep:socket2", "dep:tokio"]
+
+[dependencies]
+bytes = { workspace = true, optional = true }
+quinn-proto = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+socket2 = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+
+[[test]]
+name = "differential"
+
+[[test]]
+name = "virtual_suite"
+required-features = ["std", "proto"]
+
+[lints]
+workspace = true
+
 [workspace]
 resolver = "3"
 members = [
-    "crates/windlord-simd",
-    "crates/windlord-prob",
-    "crates/windlord-proto",
+    ".",
     "crates/windlord-netsim",
-    "crates/windlord-tokio",
-    "crates/windlord-quinn",
     "crates/xtask",
 ]
 
@@ -15,14 +58,8 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/NozdormuCDN/windlord"
-keywords = ["congestion-control", "quic", "networking", "no-std", "simd"]
-categories = ["network-programming", "no-std"]
 
 [workspace.dependencies]
-windlord-simd = { version = "0.1.0", path = "crates/windlord-simd" }
-windlord-prob = { version = "0.1.0", path = "crates/windlord-prob" }
-windlord-proto = { version = "0.1.0", path = "crates/windlord-proto" }
-
 bytes = "1.12"
 quinn-proto = { version = "0.11.19", default-features = false }
 serde = { version = "1.0.229", features = ["derive"] }
@@ -32,7 +69,6 @@ socket2 = { version = "0.6", features = ["all"] }
 tokio = { version = "1.54", default-features = false, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
 
 [workspace.lints.rust]
-unsafe_code = "forbid"
 missing_docs = "warn"
 rust_2018_idioms = { level = "warn", priority = -1 }
 

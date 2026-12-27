@@ -6,9 +6,9 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use windlord::prob::CongestionAlgo;
 use windlord_netsim::microbench::{run_integrity_torture, run_simd_microbench};
 use windlord_netsim::runner::{SCENARIOS, run_scenario, run_suite};
-use windlord_prob::CongestionAlgo;
 
 fn parse_cc(s: &str) -> CongestionAlgo {
     CongestionAlgo::from_name(s).unwrap_or(CongestionAlgo::Prob)

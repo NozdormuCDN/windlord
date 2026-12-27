@@ -5,14 +5,14 @@ use std::hint::black_box;
 use std::time::Instant;
 
 use sha2::{Digest, Sha256};
-use windlord_proto::{CongestionAlgo, Endpoint, EngineConfig, SscpFlags, SscpHeader, StreamState};
-use windlord_simd::SimdLevel;
-use windlord_simd::cksum::checksum_rfc1071_with_level;
-use windlord_simd::demux::{CTRL_EMPTY, probe_h2_group32_with_level};
-use windlord_simd::prob_batch::accumulate_moments_with_level;
-use windlord_simd::rack_soa::{RackScanParams, rack_scan_slice_with_level};
-use windlord_simd::reasm::reasm_scan_intervals64_with_level;
-use windlord_simd::sack::sack_diff_and_count_with_level;
+use windlord::proto::{CongestionAlgo, Endpoint, EngineConfig, SscpFlags, SscpHeader, StreamState};
+use windlord::simd::SimdLevel;
+use windlord::simd::cksum::checksum_rfc1071_with_level;
+use windlord::simd::demux::{CTRL_EMPTY, probe_h2_group32_with_level};
+use windlord::simd::prob_batch::accumulate_moments_with_level;
+use windlord::simd::rack_soa::{RackScanParams, rack_scan_slice_with_level};
+use windlord::simd::reasm::reasm_scan_intervals64_with_level;
+use windlord::simd::sack::sack_diff_and_count_with_level;
 
 /// Runs SIMD kernel microbenchmarks across `Scalar`, `Sse42`, and `Avx2`.
 pub fn run_simd_microbench() {
@@ -22,7 +22,7 @@ pub fn run_simd_microbench() {
 
     println!(
         "=== Windlord SIMD Microbenchmarks (host={:?}) ===",
-        windlord_simd::host_platform()
+        windlord::simd::host_platform()
     );
     for level in levels {
         let t0 = Instant::now();

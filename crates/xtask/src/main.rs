@@ -19,99 +19,90 @@ fn run(cmd: &mut Command, label: &str) -> Result<(), String> {
 fn check_nostd() -> Result<(), String> {
     println!("[xtask] check-nostd: x86_64 + aarch64-unknown-linux-musl");
     run(
-        Command::new("cargo").args([
-            "check",
-            "--offline",
-            "--no-default-features",
-            "-p",
-            "windlord-simd",
-            "-p",
-            "windlord-prob",
-            "-p",
-            "windlord-proto",
-        ]),
-        "check-nostd x86_64",
+        Command::new("cargo").args(["check", "--no-default-features", "-p", "windlord"]),
+        "check-nostd x86_64 core",
     )?;
     run(
         Command::new("cargo").args([
             "check",
-            "--offline",
+            "--no-default-features",
+            "--features",
+            "simd,proto",
+            "-p",
+            "windlord",
+        ]),
+        "check-nostd x86_64 simd+proto",
+    )?;
+    run(
+        Command::new("cargo").args([
+            "check",
             "--target",
             "aarch64-unknown-linux-musl",
             "--no-default-features",
             "-p",
-            "windlord-simd",
-            "-p",
-            "windlord-prob",
-            "-p",
-            "windlord-proto",
+            "windlord",
         ]),
-        "check-nostd aarch64",
+        "check-nostd aarch64 core",
+    )?;
+    run(
+        Command::new("cargo").args([
+            "check",
+            "--target",
+            "aarch64-unknown-linux-musl",
+            "--no-default-features",
+            "--features",
+            "simd,proto",
+            "-p",
+            "windlord",
+        ]),
+        "check-nostd aarch64 simd+proto",
     )?;
 
-    // Emit release assembly for windlord-prob and verify zero x87/SSE/AVX FP arithmetic instructions.
+    // Emit release assembly for pure no_std `windlord` (prob-only) and verify zero FP instructions.
     run(
         Command::new("cargo").args([
             "rustc",
-            "--offline",
             "--release",
             "--no-default-features",
             "-p",
-            "windlord-prob",
+            "windlord",
             "--lib",
             "--",
             "--emit=asm",
         ]),
-        "emit windlord-prob asm",
+        "emit windlord asm",
     )?;
-    let mut asm_path = None;
-    let build_prob = Path::new("target/release/build/windlord-prob");
-    if build_prob.exists() {
-        for entry in
-            fs::read_dir(build_prob).map_err(|e| format!("read build/windlord-prob: {e}"))?
-        {
-            let out = entry
-                .map_err(|e| format!("dir entry: {e}"))?
-                .path()
-                .join("out");
-            if let Ok(files) = fs::read_dir(out) {
-                for f in files.flatten() {
-                    let p = f.path();
-                    if p.file_name()
-                        .and_then(|n| n.to_str())
-                        .is_some_and(|n| n.starts_with("windlord_prob-"))
-                        && p.extension()
-                            .is_some_and(|ext| ext.eq_ignore_ascii_case("s"))
-                    {
-                        asm_path = Some(p);
-                        break;
-                    }
-                }
-            }
-            if asm_path.is_some() {
-                break;
-            }
-        }
-    }
-    if asm_path.is_none() {
-        let deps_dir = Path::new("target/release/deps");
-        if let Ok(files) = fs::read_dir(deps_dir) {
+    let mut best: Option<(std::time::SystemTime, std::path::PathBuf)> = None;
+    let mut consider_dir = |dir: &Path| {
+        if let Ok(files) = fs::read_dir(dir) {
             for f in files.flatten() {
                 let p = f.path();
                 if p.file_name()
                     .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with("windlord_prob-"))
+                    .is_some_and(|n| n.starts_with("windlord-"))
                     && p.extension()
                         .is_some_and(|ext| ext.eq_ignore_ascii_case("s"))
                 {
-                    asm_path = Some(p);
-                    break;
+                    let mtime = f
+                        .metadata()
+                        .and_then(|m| m.modified())
+                        .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                    if best.as_ref().is_none_or(|(prev, _)| mtime >= *prev) {
+                        best = Some((mtime, p));
+                    }
                 }
             }
         }
+    };
+    let build_dir = Path::new("target/release/build/windlord");
+    if let Ok(entries) = fs::read_dir(build_dir) {
+        for entry in entries.flatten() {
+            consider_dir(&entry.path().join("out"));
+        }
     }
-    let asm_path =
-        asm_path.ok_or_else(|| "no windlord_prob-*.s found under target/release".to_string())?;
+    consider_dir(Path::new("target/release/deps"));
+    let (_, asm_path) =
+        best.ok_or_else(|| "no windlord-*.s found under target/release".to_string())?;
     let asm = fs::read_to_string(&asm_path)
         .map_err(|e| format!("read asm {}: {e}", asm_path.display()))?;
     let forbidden = [
@@ -133,7 +124,8 @@ fn check_nostd() -> Result<(), String> {
     for pat in forbidden {
         if asm.contains(pat) {
             return Err(format!(
-                "zero-FPU gate FAILED: found {pat:?} in windlord-prob asm"
+                "zero-FPU gate FAILED: found {pat:?} in windlord asm ({})",
+                asm_path.display()
             ));
         }
     }
@@ -212,28 +204,29 @@ fn check_ebpf() -> Result<(), String> {
 }
 
 fn simd_matrix() -> Result<(), String> {
-    println!("[xtask] simd-matrix: testing windlord-simd + windlord-prob(simd) + windlord-proto");
+    println!("[xtask] simd-matrix: testing windlord no-default, default, quinn, all-features");
     run(
-        Command::new("cargo").args([
-            "test",
-            "--offline",
-            "-p",
-            "windlord-simd",
-            "-p",
-            "windlord-proto",
-        ]),
-        "simd-matrix tests",
+        Command::new("cargo").args(["test", "-p", "windlord", "--no-default-features"]),
+        "simd-matrix no-default-features",
+    )?;
+    run(
+        Command::new("cargo").args(["test", "-p", "windlord"]),
+        "simd-matrix default",
     )?;
     run(
         Command::new("cargo").args([
-            "test",
-            "--offline",
+            "check",
             "-p",
-            "windlord-prob",
+            "windlord",
+            "--no-default-features",
             "--features",
-            "simd",
+            "quinn",
         ]),
-        "simd-matrix prob+simd tests",
+        "simd-matrix quinn-only (forbid unsafe_code)",
+    )?;
+    run(
+        Command::new("cargo").args(["test", "-p", "windlord", "--all-features"]),
+        "simd-matrix all-features",
     )?;
     Ok(())
 }
@@ -253,7 +246,6 @@ fn main() -> ExitCode {
         "bench-wan" => run(
             Command::new("cargo").args([
                 "run",
-                "--offline",
                 "--release",
                 "-p",
                 "windlord-netsim",
@@ -272,9 +264,9 @@ fn main() -> ExitCode {
             run(
                 Command::new("cargo").args([
                     "clippy",
-                    "--offline",
                     "--workspace",
                     "--all-targets",
+                    "--all-features",
                     "--",
                     "-D",
                     "warnings",
@@ -282,8 +274,8 @@ fn main() -> ExitCode {
                 "clippy",
             )?;
             run(
-                Command::new("cargo").args(["test", "--offline", "--workspace"]),
-                "test --workspace",
+                Command::new("cargo").args(["test", "--workspace", "--all-features"]),
+                "test --workspace --all-features",
             )?;
             simd_matrix()?;
             check_nostd()?;

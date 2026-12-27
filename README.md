@@ -161,15 +161,15 @@ flowchart TB
 
 ---
 
-## 📦 工作区结构
+## 📦 包与模块结构（单包 `windlord`）
 
-| Crate / 目录 | `no_std` | 安全约束 | 核心职责 |
+| 模块 / Crate | `no_std` | 安全约束 | 核心职责 |
 | :--- | :---: | :--- | :--- |
-| **`crates/windlord-simd`** | ✅（`std` 可选） | `#![forbid(unsafe_op_in_unsafe_fn)]` | 6 档 ISA 动态派发与 6 个热路径向量算子（`cksum`, `sack`, `rack_soa`, `demux`, `prob_batch`, `reasm`） |
-| **`crates/windlord-prob`** | ✅ 纯 `#![no_std]` | `#![forbid(unsafe_code)]` | `104B` `ProbEngine`、`16B` `BudgetPacer`、纯整数 `CubicEngine` (RFC 9438) 与 `AimdEngine`（零 FPU） |
-| **`crates/windlord-proto`** | ✅（`alloc`/`std` 可选） | `#![forbid(unsafe_code)]` | Sans-IO 线缆兼容 `SSCP` 协议栈（`30B` 头、`2048-bit` SACK、`SendWindowSoA`、`RecvAssembler`、4 级 64 叉 FIFO 时间轮、`StaticSlab` / `ArenaPool`） |
-| **`crates/windlord-quinn`** | `std` | `#![forbid(unsafe_code)]` | 零业务耦合 `quinn-proto 0.11` `Controller` / `ControllerFactory` 适配器、`H3TransportOptions` 与无锁遥测 |
-| **`crates/windlord-tokio`** | `std` | `#![forbid(unsafe_code)]` | Tokio 异步 UDP 运行时（`AsyncRead + AsyncWrite`）、弱网损伤代理与 C 兼容 `windlord-udp` CLI |
+| **`src/simd/`** (`feature = "simd"`) | ✅（`std` 可选） | `#![forbid(unsafe_op_in_unsafe_fn)]` | 6 档 ISA 动态派发与 6 个热路径向量算子（`cksum`, `sack`, `rack_soa`, `demux`, `prob_batch`, `reasm`） |
+| **`src/prob/`**（默认始终编译） | ✅ 纯 `#![no_std]` | `#[forbid(unsafe_code)]` | `104B` `ProbEngine`、`16B` `BudgetPacer`、纯整数 `CubicEngine` (RFC 9438) 与 `AimdEngine`（零 FPU） |
+| **`src/proto/`** (`feature = "proto"`) | ✅（`alloc`/`std` 可选） | `#[forbid(unsafe_code)]` | Sans-IO 线缆兼容 `SSCP` 协议栈（`30B` 头、`2048-bit` SACK、`SendWindowSoA`、`RecvAssembler`、4 级 64 叉 FIFO 时间轮、`StaticSlab` / `ArenaPool`） |
+| **`src/quinn.rs`** (`feature = "quinn"`) | `std` | `#[forbid(unsafe_code)]` | 零业务耦合 `quinn-proto 0.11` `Controller` / `ControllerFactory` 适配器、`H3TransportOptions` 与无锁遥测 |
+| **`src/tokio.rs`** (`feature = "tokio"`) | `std` | `#[forbid(unsafe_code)]` | Tokio 异步 UDP 运行时（`AsyncRead + AsyncWrite`）、弱网损伤代理与 C 兼容 `windlord-udp` CLI |
 | **`crates/windlord-netsim`** | `std` | `#![forbid(unsafe_code)]` | 1:1 `netsim.h` WAN 仿真器、29 例真实轨迹基准运行器、SIMD 微基准与 `1 GiB` 完整性压测 |
 | **`crates/xtask`** | `std` | `#![forbid(unsafe_code)]` | 自动化 CI 门禁：`fmt`、`simd-matrix`、`check-nostd`、`check-ebpf`、`bench-wan`、`ci` |
 | **`ebpf/`** | Linux CO-RE BTF | Verifier-ready | `bpf_tcp_sscp_prob.bpf.c`（`struct_ops` `tcp_congestion_ops`，精确 `104B` `icsk_ca_priv` 布局） |
@@ -182,7 +182,7 @@ flowchart TB
 
 ```rust
 use std::sync::Arc;
-use windlord_quinn::{
+use windlord::quinn::{
     build_controller_factory_with_telemetry, DEFAULT_H3_MAX_WINDOW_BYTES,
     H3CongestionAlgo, H3TransportOptions, ProbTelemetryCollector,
 };
@@ -205,7 +205,7 @@ let _policer_bps = snap.policer_ratio_bps();
 
 ```rust
 use core::mem::size_of;
-use windlord_prob::{BudgetPacer, ProbControlCore, ProbEngine, ProbParams, RttSnapshot};
+use windlord::prob::{BudgetPacer, ProbControlCore, ProbEngine, ProbParams, RttSnapshot};
 
 assert_eq!(size_of::<ProbEngine>(), 104);
 assert_eq!(size_of::<BudgetPacer>(), 16);

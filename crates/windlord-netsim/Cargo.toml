@@ -7,9 +7,7 @@ repository.workspace = true
 publish = false
 
 [dependencies]
-windlord-simd = { workspace = true }
-windlord-prob = { workspace = true }
-windlord-proto = { workspace = true }
+windlord = { path = "../..", features = ["std", "simd", "proto"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }

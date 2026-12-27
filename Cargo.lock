@@ -555,54 +555,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "windlord"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "quinn-proto",
+ "serde",
+ "socket2",
+ "tokio",
+]
+
+[[package]]
 name = "windlord-netsim"
 version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "windlord-prob",
- "windlord-proto",
- "windlord-simd",
-]
-
-[[package]]
-name = "windlord-prob"
-version = "0.1.0"
-dependencies = [
- "windlord-simd",
-]
-
-[[package]]
-name = "windlord-proto"
-version = "0.1.0"
-dependencies = [
- "windlord-prob",
- "windlord-simd",
-]
-
-[[package]]
-name = "windlord-quinn"
-version = "0.1.0"
-dependencies = [
- "quinn-proto",
- "serde",
- "windlord-prob",
-]
-
-[[package]]
-name = "windlord-simd"
-version = "0.1.0"
-
-[[package]]
-name = "windlord-tokio"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "socket2",
- "tokio",
- "windlord-prob",
- "windlord-proto",
+ "windlord",
 ]
 
 [[package]]

@@ -6,8 +6,8 @@ use std::path::Path;
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
-use windlord_prob::CongestionAlgo;
-use windlord_proto::{Endpoint, EngineConfig, StreamState};
+use windlord::prob::CongestionAlgo;
+use windlord::proto::{Endpoint, EngineConfig, StreamState};
 
 use crate::netsim::NetsimLink;
 
