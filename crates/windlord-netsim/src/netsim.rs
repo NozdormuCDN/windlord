@@ -53,8 +53,7 @@ struct DirChannel {
     pkt_rng: u64,
     ge: CtmcGe,
     cursor: usize,
-    last_deliv_ms: f64,
-    enforce_fifo_order: bool,
+    last_deliv_ms: Vec<f64>,
 
     bn_enabled: bool,
     bn_mode: BottleneckMode,
@@ -148,8 +147,6 @@ impl NetsimLink {
             ch: [DirChannel::default(), DirChannel::default()],
         };
         nl.reseed(s);
-        nl.ch[0].enforce_fifo_order = true;
-        nl.ch[1].enforce_fifo_order = true;
         nl
     }
 
@@ -396,6 +393,16 @@ impl NetsimLink {
     /// Processes one packet through `dir` (`0` = downlink/forward, `1` = uplink/reverse).
     /// Returns `Some(deliv_ms)` if delivered, or `None` if dropped.
     pub fn transmit(&mut self, dir: usize, now_ms: f64, wire_bytes: f64) -> Option<f64> {
+        self.transmit_flow(dir, 0, now_ms, wire_bytes)
+    }
+
+    pub(crate) fn transmit_flow(
+        &mut self,
+        dir: usize,
+        flow: usize,
+        now_ms: f64,
+        wire_bytes: f64,
+    ) -> Option<f64> {
         let d = dir & 1;
         let slot_opt = self.lookup_slot(d, now_ms);
         let c = &mut self.ch[d];
@@ -471,12 +478,12 @@ impl NetsimLink {
             }
         }
 
-        let mut deliv = now_ms + prop_ms + q_ms;
-        if c.enforce_fifo_order && deliv < c.last_deliv_ms {
-            deliv = c.last_deliv_ms;
+        if flow >= c.last_deliv_ms.len() {
+            c.last_deliv_ms.resize(flow + 1, 0.0);
         }
-        c.last_deliv_ms = deliv;
-        Some(deliv)
+        let last = &mut c.last_deliv_ms[flow];
+        *last = last.max(now_ms + prop_ms + q_ms);
+        Some(*last)
     }
 
     /// Current FIFO queue delay at `now_ms`.
@@ -512,4 +519,28 @@ fn parse_header_f64(line: &str, key: &str) -> Option<f64> {
         })
         .collect();
     tok.parse::<f64>().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn delay_decreases_preserve_order_only_within_a_flow() {
+        let mut link = NetsimLink::new(20.0, 1);
+        link.slots = vec![
+            NetsimSlot {
+                dn_ms: 100.0,
+                ..NetsimSlot::default()
+            },
+            NetsimSlot {
+                t_ms: 1.0,
+                ..NetsimSlot::default()
+            },
+        ];
+        assert_eq!(link.transmit_flow(0, 0, 0.0, 1280.0), Some(110.0));
+        assert_eq!(link.transmit_flow(0, 128, 1.0, 1280.0), Some(11.0));
+        assert_eq!(link.transmit(0, 2.0, 1280.0), Some(110.0));
+        assert_eq!(link.transmit(1, 2.0, 1280.0), Some(12.0));
+    }
 }

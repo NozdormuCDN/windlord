@@ -7,6 +7,11 @@ use windlord::proto::{
     SscpSackBlock, StaticSlab, Stream, StreamState,
 };
 
+const VIRTUAL_CONFIG: EngineConfig = EngineConfig {
+    tick_scale: 10,
+    ..EngineConfig::WAN_BENCH_DEFAULT
+};
+
 type TxHook = Box<dyn FnMut(bool, &[u8], u64) -> Option<Vec<(u64, Vec<u8>)>>>;
 
 struct VNet {
@@ -224,7 +229,7 @@ fn wire_header_and_sack_roundtrip_golden() {
 #[test]
 fn handshake_ack_loss_1_and_2() {
     for drops in [1u32, 2u32] {
-        let cfg = EngineConfig::WAN_BENCH_DEFAULT;
+        let cfg = VIRTUAL_CONFIG;
         let mut ep = Endpoint::new(cfg, 4, 1);
         ep.alloc_stream(1, 2, CongestionAlgo::Aimd, 1)
             .unwrap_or_else(|_| panic!("alloc"));
@@ -264,7 +269,7 @@ fn handshake_ack_loss_1_and_2() {
 
 #[test]
 fn handshake_rescue_with_data() {
-    let cfg = EngineConfig::WAN_BENCH_DEFAULT;
+    let cfg = VIRTUAL_CONFIG;
     let mut ep = Endpoint::new(cfg, 4, 1);
     ep.alloc_stream(1, 2, CongestionAlgo::Aimd, 1)
         .unwrap_or_else(|_| panic!("alloc"));
@@ -319,7 +324,7 @@ fn handshake_rescue_with_data() {
 
 #[test]
 fn handshake_0rtt_cookie_early_data_and_wrong_cookie_fallback() {
-    let cfg = EngineConfig::WAN_BENCH_DEFAULT;
+    let cfg = VIRTUAL_CONFIG;
     let peer = 0x1020_3040u32;
     let run = |cookie: u32, early: &[u8]| -> (u32, u64) {
         let mut ep = Endpoint::new(cfg, 4, 1);
@@ -384,7 +389,7 @@ fn handshake_0rtt_cookie_early_data_and_wrong_cookie_fallback() {
 
 #[test]
 fn recovery_burst6_drops() {
-    let cfg = EngineConfig::WAN_BENCH_DEFAULT;
+    let cfg = VIRTUAL_CONFIG;
     let data = pattern_bytes(200_000);
     let mut tx_pkts = 0u32;
     let mut dropped = Vec::<u32>::new();
@@ -412,7 +417,7 @@ fn recovery_burst6_drops() {
 
 #[test]
 fn recovery_rexmit_drop_via_rto() {
-    let cfg = EngineConfig::WAN_BENCH_DEFAULT;
+    let cfg = VIRTUAL_CONFIG;
     let data = pattern_bytes(120_000);
     let mut tx_pkts = 0u32;
     let mut target_seq = None;
@@ -443,7 +448,7 @@ fn recovery_rexmit_drop_via_rto() {
 
 #[test]
 fn recovery_multi_hole_sack() {
-    let cfg = EngineConfig::WAN_BENCH_DEFAULT;
+    let cfg = VIRTUAL_CONFIG;
     let data = pattern_bytes(400_000);
     let targets = [20u32, 35, 55, 80, 110, 145, 180, 215];
     let mut tx_pkts = 0u32;
@@ -472,7 +477,7 @@ fn recovery_multi_hole_sack() {
 
 #[test]
 fn recovery_tlp_tail_loss() {
-    let cfg = EngineConfig::WAN_BENCH_DEFAULT;
+    let cfg = VIRTUAL_CONFIG;
     let data = pattern_bytes(4 * cfg.mss());
     let mut tx_pkts = 0u32;
     let mut dropped = false;
@@ -497,7 +502,7 @@ fn recovery_tlp_tail_loss() {
 
 #[test]
 fn recovery_reordering_no_spurious_rtx() {
-    let cfg = EngineConfig::WAN_BENCH_DEFAULT;
+    let cfg = VIRTUAL_CONFIG;
     let data = pattern_bytes(100_000);
     let mut tx_pkts = 0u32;
     let mut delayed = false;
@@ -523,9 +528,10 @@ fn recovery_reordering_no_spurious_rtx() {
 
 #[test]
 fn zero_window_persist_and_resume() {
-    let mut cfg = EngineConfig::WAN_BENCH_DEFAULT;
+    let mut cfg = VIRTUAL_CONFIG;
     cfg.recv_limit = 8192;
-    cfg.recv_win_init = 8192;
+    cfg.recv_win_init = cfg.recv_limit;
+    cfg.send_mem_max = 32_768;
     let data = pattern_bytes(32_768);
     let mut ep = Endpoint::new(cfg, 4, 1);
     ep.alloc_stream(1, 2, CongestionAlgo::Aimd, 1)
@@ -542,6 +548,7 @@ fn zero_window_persist_and_resume() {
         vnet.enqueue(true, &p);
     }
     let mut sent = false;
+    let mut queued = false;
     let mut recvd = Vec::new();
     let mut buf = [0u8; 4096];
     for step in 0..8000u64 {
@@ -549,7 +556,7 @@ fn zero_window_persist_and_resume() {
         if ep.state(1) == StreamState::Established && !sent {
             sent = true;
             let mut tx = Vec::new();
-            let _ = ep.send(1, &data, vnet.now, &mut |p: &[u8]| {
+            let _ = ep.send(1, &data[..8192], vnet.now, &mut |p: &[u8]| {
                 tx.push(p.to_vec());
                 true
             });
@@ -557,7 +564,15 @@ fn zero_window_persist_and_resume() {
                 vnet.enqueue(true, &p);
             }
         }
-        // Hold reader paused for 500 ticks after window fills, then drain.
+        if !queued && ep.stream(1).is_some_and(|s| s.snd_wnd == 0) {
+            let mut blocked = |_: &[u8]| panic!("new data crossed a closed window");
+            assert_eq!(
+                ep.send(1, &data[8192..], vnet.now, &mut blocked),
+                Ok(data.len() - 8192)
+            );
+            assert!(ep.send(1, &data, vnet.now, &mut blocked).is_err());
+            queued = true;
+        }
         if step >= 500 {
             let mut tx = Vec::new();
             while let Ok(n) = ep.recv(2, &mut buf, vnet.now, &mut |p: &[u8]| {
@@ -577,12 +592,13 @@ fn zero_window_persist_and_resume() {
             break;
         }
     }
-    assert!(recvd.len() >= 8192);
+    assert!(queued);
+    assert_eq!(recvd, data);
 }
 
 #[test]
 fn close_fin_bidirectional_and_slow_reader() {
-    let cfg = EngineConfig::WAN_BENCH_DEFAULT;
+    let cfg = VIRTUAL_CONFIG;
     let data = pattern_bytes(65_536);
     let mut ep = Endpoint::new(cfg, 4, 1);
     ep.alloc_stream(1, 2, CongestionAlgo::Aimd, 1)
@@ -748,4 +764,54 @@ fn nostd_static_slab_16kib_reliable_transfer() {
     sb.cleanup(&mut pool_b);
     assert_eq!(pool_a.live_slots(), 0);
     assert_eq!(pool_b.live_slots(), 0);
+}
+
+#[test]
+fn rto_retransmits_only_the_head_over_a_reduced_window() -> Result<(), windlord::proto::ProtoError>
+{
+    let cfg = EngineConfig::UDP_DEFAULT;
+    let mss = cfg.mss();
+    for cc in [CongestionAlgo::Aimd, CongestionAlgo::Cubic] {
+        let mut ep = Endpoint::new(cfg, 2, 0);
+        ep.alloc_stream(1, 2, cc, 0)?;
+        ep.alloc_stream(2, 1, cc, 0)?;
+        let mut net = VNet::new(25_000);
+        ep.connect(1, 0, &[], net.now, &mut |p: &[u8]| {
+            net.enqueue(true, p);
+            true
+        })?;
+        for _ in 0..3 {
+            net.step(&mut ep, 25_000);
+        }
+        let mut drop_data = |_: &[u8]| true;
+        ep.send(1, &vec![0; 4 * mss], net.now, &mut drop_data)?;
+        let deadline = ep
+            .stream(1)
+            .and_then(|st| st.timers.retrans)
+            .unwrap_or_default();
+        let second = u64::midpoint(net.now, deadline);
+        for t in (net.now..deadline).step_by(100) {
+            if t == second {
+                ep.send(1, &vec![0; 10 * mss], t, &mut drop_data)?;
+            }
+            ep.poll_timers(t, &mut drop_data);
+        }
+        let before = ep
+            .stream(1)
+            .ok_or(windlord::proto::ProtoError::UnknownStream)?;
+        assert_eq!(before.flight, before.cwnd());
+        let head = before.snd_una;
+        let mut tx = Vec::new();
+        ep.poll_timers(deadline, &mut |p: &[u8]| {
+            if let Some(h) = SscpHeader::decode_unchecked(p)
+                && h.flags == SscpFlags::DATA
+            {
+                tx.push(h.seq);
+            }
+            true
+        });
+        assert_eq!(tx, [head]);
+        assert!(ep.stream(1).is_some_and(|s| s.flight > s.cwnd()));
+    }
+    Ok(())
 }

@@ -71,11 +71,10 @@ impl ProbParams {
         cwnd_max: 67_108_864,
     };
 
-    /// Default parameters matching C `wan_bench` (`100 µs` ticks, `MTU = 1280`, `64 MiB` cap).
+    #[doc = "WAN benchmark parameters at microsecond resolution."]
     pub const WAN_BENCH_DEFAULT: Self = Self {
-        tick_scale: 10,
         mss: 1250,
-        cwnd_max: 67_108_864,
+        ..Self::UDP_DEFAULT
     };
 }
 

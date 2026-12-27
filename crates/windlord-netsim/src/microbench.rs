@@ -1,6 +1,6 @@
 //! SIMD kernel microbenchmarks and 1 GiB high-loss deterministic integrity torture test.
 
-use std::collections::VecDeque;
+use crate::events::Events;
 use std::hint::black_box;
 use std::time::Instant;
 
@@ -178,11 +178,14 @@ pub fn run_integrity_torture(
         .map_err(|_| "alloc 2")?;
 
     let mut now = 1u64;
-    let mut q = VecDeque::<(u64, bool, Vec<u8>)>::new();
-    let _ = ep.connect(1, 0, &[], now, &mut |p: &[u8]| {
-        q.push_back((now + 10, true, p.to_vec()));
+    let mut events = Events::default();
+    let mut ready = Vec::new();
+    let delay = u64::from(cfg.tick_scale);
+    ep.connect(1, 0, &[], now, &mut |p: &[u8]| {
+        events.schedule(now + delay, p);
         true
-    });
+    })
+    .map_err(|_| "connection setup failed")?;
 
     let mut rng = 0x9E37_79B9_7F4A_7C15u64;
     let mut next_u32 = || {
@@ -208,52 +211,26 @@ pub fn run_integrity_torture(
     let start = Instant::now();
 
     while recvd < total_bytes || !closed || !ep.is_closed(1) || !ep.is_closed(2) {
-        now += 10;
-        let mut ready = Vec::new();
-        while let Some(front) = q.front() {
-            if front.0 <= now {
-                if let Some(item) = q.pop_front() {
-                    ready.push(item);
-                }
+        now = events.next(&ep, u64::MAX);
+        if now == u64::MAX {
+            return Err(format!("transfer stalled after {recvd} bytes"));
+        }
+        events.drain(now, &mut ready);
+        let mut transmit = |p: &[u8]| {
+            if SscpHeader::decode_unchecked(p)
+                .is_some_and(|h| h.fd == 2 && h.flags == SscpFlags::DATA)
+                && next_u32() % 1_000_000 < loss_ppm
+            {
+                drops += 1;
             } else {
-                break;
+                events.schedule(now + delay, p);
             }
-        }
-        for (_, to_b, pkt) in ready {
-            let mut out = Vec::new();
-            let _ = ep.on_datagram(&pkt, now, &mut |p: &[u8]| {
-                out.push(p.to_vec());
-                true
-            });
-            for p in out {
-                if !to_b {
-                    if let Some(h) = SscpHeader::decode_unchecked(&p) {
-                        if h.flags == SscpFlags::DATA && (next_u32() % 1_000_000) < loss_ppm {
-                            drops += 1;
-                            continue;
-                        }
-                    }
-                }
-                q.push_back((now + 10, !to_b, p));
-            }
-        }
-        let mut t_out = Vec::new();
-        ep.poll_timers(now, &mut |p: &[u8]| {
-            t_out.push(p.to_vec());
             true
-        });
-        for p in t_out {
-            let to_b = SscpHeader::decode_unchecked(&p).is_some_and(|h| h.fd == 2);
-            if to_b {
-                if let Some(h) = SscpHeader::decode_unchecked(&p) {
-                    if h.flags == SscpFlags::DATA && (next_u32() % 1_000_000) < loss_ppm {
-                        drops += 1;
-                        continue;
-                    }
-                }
-            }
-            q.push_back((now + 10, to_b, p));
+        };
+        for packet in ready.drain(..) {
+            let _ = ep.on_datagram(&packet, now, &mut transmit);
         }
+        ep.poll_timers(now, &mut transmit);
 
         if ep.state(1) == StreamState::Established && sent < total_bytes {
             while sent < total_bytes {
@@ -264,43 +241,20 @@ pub fn run_integrity_torture(
                     break;
                 }
                 let take = (total_bytes - sent).min(chunk_size as u64) as usize;
-                let mut tx = Vec::new();
-                if ep
-                    .send(1, &send_buf[..take], now, &mut |p: &[u8]| {
-                        tx.push(p.to_vec());
-                        true
-                    })
-                    .is_err()
-                {
+                if ep.send(1, &send_buf[..take], now, &mut transmit).is_err() {
                     break;
                 }
                 tx_hasher.update(&send_buf[..take]);
                 sent += take as u64;
-                for p in tx {
-                    if let Some(h) = SscpHeader::decode_unchecked(&p) {
-                        if h.flags == SscpFlags::DATA && (next_u32() % 1_000_000) < loss_ppm {
-                            drops += 1;
-                            continue;
-                        }
-                    }
-                    q.push_back((now + 10, true, p));
-                }
             }
         }
 
         if !ep.is_closed(2) {
             loop {
-                let mut tx = Vec::new();
-                match ep.recv(2, &mut recv_buf, now, &mut |p: &[u8]| {
-                    tx.push(p.to_vec());
-                    true
-                }) {
+                match ep.recv(2, &mut recv_buf, now, &mut transmit) {
                     Ok(n) if n > 0 => {
                         rx_hasher.update(&recv_buf[..n]);
                         recvd += n as u64;
-                        for p in tx {
-                            q.push_back((now + 10, false, p));
-                        }
                     }
                     _ => break,
                 }
@@ -309,14 +263,7 @@ pub fn run_integrity_torture(
 
         if recvd == total_bytes && !closed {
             closed = true;
-            let mut tx = Vec::new();
-            ep.close(1, now, &mut |p: &[u8]| {
-                tx.push(p.to_vec());
-                true
-            });
-            for p in tx {
-                q.push_back((now + 10, true, p));
-            }
+            ep.close(1, now, &mut transmit);
         }
     }
 

@@ -3,45 +3,75 @@
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::Arc;
-use std::task::{Context, Poll, Waker};
+use std::sync::{Arc, OnceLock};
+use std::task::{Context, Poll, ready};
 use std::time::{Duration, Instant};
 
 use crate::prob::CongestionAlgo;
 use crate::proto::{Endpoint, EngineConfig, StreamState};
 use ::tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use ::tokio::net::UdpSocket;
-use ::tokio::sync::{Mutex, mpsc};
+use ::tokio::sync::mpsc;
 use bytes::BytesMut;
 
 /// Async single-stream reliable SSCP handle implementing [`AsyncRead`] + [`AsyncWrite`].
 pub struct WindlordStream {
     rx: mpsc::Receiver<Vec<u8>>,
     tx: mpsc::Sender<StreamCmd>,
-    write_waker: Arc<std::sync::Mutex<Option<Waker>>>,
+    completion: mpsc::Receiver<()>,
+    failure: Arc<OnceLock<io::ErrorKind>>,
+    max_write: usize,
+    state: WriteState,
     read_buf: BytesMut,
-    closed: bool,
 }
 
-fn wake_writer(slot: &std::sync::Mutex<Option<Waker>>) {
-    let waker = slot
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .take();
-    if let Some(w) = waker {
-        w.wake();
-    }
-}
-
-fn register_writer(slot: &std::sync::Mutex<Option<Waker>>, waker: &Waker) {
-    *slot
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(waker.clone());
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WriteState {
+    Idle,
+    Writing,
+    Dirty,
+    Flushing,
+    Closing,
+    Closed,
 }
 
 enum StreamCmd {
     Write(Vec<u8>),
+    Flush,
     Shutdown,
+}
+
+impl WindlordStream {
+    fn stopped(&self) -> io::Error {
+        self.failure
+            .get()
+            .copied()
+            .unwrap_or(io::ErrorKind::BrokenPipe)
+            .into()
+    }
+
+    fn submit(&mut self, cmd: StreamCmd) -> io::Result<()> {
+        let state = match cmd {
+            StreamCmd::Write(_) => WriteState::Writing,
+            StreamCmd::Flush => WriteState::Flushing,
+            StreamCmd::Shutdown => WriteState::Closing,
+        };
+        self.tx.try_send(cmd).map_err(|_| self.stopped())?;
+        self.state = state;
+        Ok(())
+    }
+
+    fn poll_complete(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let next = match self.state {
+            WriteState::Writing => WriteState::Dirty,
+            WriteState::Flushing => WriteState::Idle,
+            WriteState::Closing => WriteState::Closed,
+            _ => return Poll::Ready(Ok(())),
+        };
+        ready!(self.completion.poll_recv(cx)).ok_or_else(|| self.stopped())?;
+        self.state = next;
+        Poll::Ready(Ok(()))
+    }
 }
 
 impl AsyncRead for WindlordStream {
@@ -50,6 +80,9 @@ impl AsyncRead for WindlordStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
         if !self.read_buf.is_empty() {
             let take = buf.remaining().min(self.read_buf.len());
             buf.put_slice(&self.read_buf.split_to(take));
@@ -64,7 +97,11 @@ impl AsyncRead for WindlordStream {
                 }
                 Poll::Ready(Ok(()))
             }
-            Poll::Ready(None) => Poll::Ready(Ok(())),
+            Poll::Ready(None) => Poll::Ready(
+                self.failure
+                    .get()
+                    .map_or(Ok(()), |kind| Err((*kind).into())),
+            ),
             Poll::Pending => Poll::Pending,
         }
     }
@@ -72,72 +109,45 @@ impl AsyncRead for WindlordStream {
 
 impl AsyncWrite for WindlordStream {
     fn poll_write(
-        self: Pin<&mut Self>,
+        mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        if self.closed {
-            return Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "windlord stream closed",
-            )));
+        ready!(self.poll_complete(cx))?;
+        if self.state == WriteState::Closed || self.tx.is_closed() {
+            return Poll::Ready(Err(self.stopped()));
         }
-        let len = buf.len();
-        match self.tx.try_send(StreamCmd::Write(buf.to_vec())) {
-            Ok(()) => Poll::Ready(Ok(len)),
-            Err(mpsc::error::TrySendError::Full(cmd)) => {
-                register_writer(&self.write_waker, cx.waker());
-                match self.tx.try_send(cmd) {
-                    Ok(()) => Poll::Ready(Ok(len)),
-                    Err(mpsc::error::TrySendError::Full(_)) => Poll::Pending,
-                    Err(mpsc::error::TrySendError::Closed(_)) => Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::BrokenPipe,
-                        "windlord endpoint stopped",
-                    ))),
-                }
-            }
-            Err(mpsc::error::TrySendError::Closed(_)) => Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "windlord endpoint stopped",
-            ))),
+        let len = buf.len().min(self.max_write);
+        if len > 0 {
+            self.submit(StreamCmd::Write(buf[..len].to_vec()))?;
         }
+        Poll::Ready(Ok(len))
     }
 
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Poll::Ready(Ok(()))
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        ready!(self.poll_complete(cx))?;
+        if self.state == WriteState::Dirty {
+            self.submit(StreamCmd::Flush)?;
+        }
+        self.poll_complete(cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if self.closed {
-            return Poll::Ready(Ok(()));
+        ready!(self.as_mut().poll_flush(cx))?;
+        if self.state != WriteState::Closed {
+            self.submit(StreamCmd::Shutdown)?;
         }
-        match self.tx.try_send(StreamCmd::Shutdown) {
-            Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {
-                self.closed = true;
-                Poll::Ready(Ok(()))
-            }
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                register_writer(&self.write_waker, cx.waker());
-                match self.tx.try_send(StreamCmd::Shutdown) {
-                    Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {
-                        self.closed = true;
-                        Poll::Ready(Ok(()))
-                    }
-                    Err(mpsc::error::TrySendError::Full(_)) => Poll::Pending,
-                }
-            }
-        }
+        self.poll_complete(cx)
     }
 }
 
-/// Async UDP endpoint wrapping a single-peer `SSCP` stream driven on Tokio.
+#[doc = "A single-peer UDP endpoint driven by Tokio."]
 pub struct WindlordEndpoint {
     local_addr: SocketAddr,
-    _guard: Arc<Mutex<()>>,
 }
 
 impl WindlordEndpoint {
-    /// Connects a reliable SSCP stream to `peer_addr` over `bind_addr`.
+    #[doc = "Start a reliable SSCP stream. Flush waits for acknowledgment of all queued data."]
     pub async fn connect(
         bind_addr: SocketAddr,
         peer_addr: SocketAddr,
@@ -146,128 +156,148 @@ impl WindlordEndpoint {
         cc: CongestionAlgo,
         cfg: EngineConfig,
     ) -> io::Result<(Self, WindlordStream)> {
-        let sock = Arc::new(UdpSocket::bind(bind_addr).await?);
+        if cfg.tick_scale == 0
+            || cfg.send_mem_max == 0
+            || cfg.mss() < 4
+            || cfg.mtu > crate::proto::stream::MAX_MTU_BUF
+        {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let sock = UdpSocket::bind(bind_addr).await?;
+        sock.connect(peer_addr).await?;
         let local_addr = sock.local_addr()?;
-        let (in_tx, in_rx) = mpsc::channel::<Vec<u8>>(256);
-        let (cmd_tx, mut cmd_rx) = mpsc::channel::<StreamCmd>(256);
-        let write_waker = Arc::new(std::sync::Mutex::new(None));
-        let write_waker_bg = Arc::clone(&write_waker);
-
-        let sock_bg = Arc::clone(&sock);
+        let mut ep = Endpoint::new(cfg, 1, 0);
+        ep.alloc_stream(local_fd, remote_fd, cc, 0)
+            .map_err(|_| io::ErrorKind::InvalidInput)?;
+        let mut packets = Vec::new();
+        ep.connect(local_fd, 0, &[], 0, &mut |p: &[u8]| {
+            packets.push(p.to_vec());
+            true
+        })
+        .map_err(|_| io::ErrorKind::InvalidInput)?;
+        let (in_tx, rx) = mpsc::channel(1);
+        let (tx, mut commands) = mpsc::channel(1);
+        let (done, completion) = mpsc::channel(1);
+        let failure = Arc::new(OnceLock::new());
+        let error = Arc::clone(&failure);
         ::tokio::spawn(async move {
-            let start = Instant::now();
-            let now_ticks = || {
-                (start.elapsed().as_micros() as u64).saturating_mul(u64::from(cfg.tick_scale))
-                    / 1000
-            };
-            let mut ep = Endpoint::new(cfg, 8, now_ticks());
-            if ep
-                .alloc_stream(local_fd, remote_fd, cc, now_ticks())
-                .is_err()
-            {
-                return;
-            }
-            let mut tx_pkts = Vec::new();
-            let _ = ep.connect(local_fd, 0, &[], now_ticks(), &mut |p: &[u8]| {
-                tx_pkts.push(p.to_vec());
-                true
-            });
-            for p in tx_pkts.drain(..) {
-                let _ = sock_bg.send_to(&p, peer_addr).await;
-            }
-
-            let mut recv_buf = vec![0u8; 2048];
-            let mut app_buf = vec![0u8; 65_536];
-            let mut pending_write: Option<Vec<u8>> = None;
-            let mut close_req = false;
-            let mut tick = ::tokio::time::interval(Duration::from_micros(250));
-
-            loop {
-                ::tokio::select! {
-                    res = sock_bg.recv_from(&mut recv_buf) => {
-                        if let Ok((n, from)) = res {
-                            if from == peer_addr {
-                                let now = now_ticks();
-                                let _ = ep.on_datagram(&recv_buf[..n], now, &mut |p: &[u8]| {
-                                    tx_pkts.push(p.to_vec());
-                                    true
-                                });
+            let result: io::Result<()> = async {
+                let start = Instant::now();
+                let now = || {
+                    (start.elapsed().as_micros() as u64).saturating_mul(u64::from(cfg.tick_scale))
+                        / 1000
+                };
+                let mut wire = vec![0; cfg.mtu + 1];
+                let mut app = vec![0; 65536];
+                let mut pending = None;
+                let mut closing = false;
+                let mut reader = true;
+                let mut complete = false;
+                loop {
+                    for p in packets.drain(..) {
+                        sock.send(&p).await?;
+                    }
+                    if complete {
+                        let _ = done.try_send(());
+                        complete = false;
+                    }
+                    if ep.is_closed(local_fd) {
+                        return Ok(());
+                    }
+                    let mut send = |p: &[u8]| {
+                        packets.push(p.to_vec());
+                        true
+                    };
+                    let deadline = ep.next_deadline().unwrap_or(u64::MAX);
+                    let delay = deadline
+                        .saturating_sub(now())
+                        .saturating_mul(1000)
+                        .div_ceil(u64::from(cfg.tick_scale));
+                    let readable = ep.stream(local_fd).is_some_and(|s| s.sb_cc > 0);
+                    ::tokio::select! {
+                        result = sock.recv(&mut wire) => {
+                            let n = result?;
+                            let _ = ep.on_datagram(&wire[..n], now(), &mut send);
+                        }
+                        cmd = commands.recv(), if pending.is_none() && !closing => {
+                            pending = Some(cmd.unwrap_or(StreamCmd::Shutdown));
+                        }
+                        permit = in_tx.reserve(), if readable && reader => {
+                            if let Ok(slot) = permit {
+                                let n = ep.recv(local_fd, &mut app, now(), &mut send)
+                                    .map_err(|_| io::ErrorKind::BrokenPipe)?;
+                                slot.send(app[..n].to_vec());
+                            } else {
+                                reader = false;
                             }
                         }
+                        () = ::tokio::time::sleep(Duration::from_micros(delay)) => {}
                     }
-                    cmd = cmd_rx.recv(), if pending_write.is_none() && !close_req => {
-                        wake_writer(&write_waker_bg);
-                        match cmd {
-                            Some(StreamCmd::Write(data)) => pending_write = Some(data),
-                            Some(StreamCmd::Shutdown) | None => close_req = true,
+                    if !reader && ep.state(local_fd) == StreamState::Closed {
+                        return Ok(());
+                    }
+                    if !ep.is_closed(local_fd) {
+                        ep.poll_timers(now(), &mut send);
+                        if ep.is_closed(local_fd) {
+                            return Err(io::ErrorKind::TimedOut.into());
                         }
                     }
-                    _ = tick.tick() => {
-                        let now = now_ticks();
-                        ep.poll_timers(now, &mut |p: &[u8]| {
-                            tx_pkts.push(p.to_vec());
-                            true
-                        });
-                    }
-                }
-
-                let now = now_ticks();
-                if let Some(data) = pending_write.take() {
-                    if ep.state(local_fd) == StreamState::Established {
-                        if ep
-                            .send(local_fd, &data, now, &mut |p: &[u8]| {
-                                tx_pkts.push(p.to_vec());
-                                true
-                            })
-                            .is_err()
-                        {
-                            pending_write = Some(data);
+                    if let Some(cmd) = pending.as_ref() {
+                        let st = ep.stream(local_fd);
+                        if st.is_some_and(|s| s.state == StreamState::SynSent) {
+                            continue;
                         }
-                    } else {
-                        pending_write = Some(data);
+                        complete = match cmd {
+                            StreamCmd::Write(data) => {
+                                let st = st.ok_or(io::ErrorKind::BrokenPipe)?;
+                                if st.state != StreamState::Established
+                                    || st.close_pending.is_some()
+                                {
+                                    return Err(io::ErrorKind::BrokenPipe.into());
+                                }
+                                if data.len()
+                                    <= cfg.send_mem_max.saturating_sub(st.snd_wmem) as usize
+                                {
+                                    ep.send(local_fd, data, now(), &mut send)
+                                        .map_err(|_| io::ErrorKind::OutOfMemory)?;
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                            StreamCmd::Flush => st.is_none_or(|s| s.snd.is_empty()),
+                            StreamCmd::Shutdown => {
+                                if !closing {
+                                    if ep.state(local_fd) == StreamState::Established {
+                                        ep.close(local_fd, now(), &mut send);
+                                    }
+                                    closing = true;
+                                }
+                                ep.stream(local_fd)
+                                    .is_none_or(|s| s.timers.retrans.is_none() && s.snd.is_empty())
+                            }
+                        };
+                        if complete {
+                            pending = None;
+                        }
                     }
-                }
-                if close_req
-                    && pending_write.is_none()
-                    && ep.state(local_fd) == StreamState::Established
-                {
-                    ep.close(local_fd, now, &mut |p: &[u8]| {
-                        tx_pkts.push(p.to_vec());
-                        true
-                    });
-                }
-                while let Ok(n) = ep.recv(local_fd, &mut app_buf, now, &mut |p: &[u8]| {
-                    tx_pkts.push(p.to_vec());
-                    true
-                }) {
-                    if n == 0 {
-                        break;
-                    }
-                    if in_tx.send(app_buf[..n].to_vec()).await.is_err() {
-                        break;
-                    }
-                }
-                for p in tx_pkts.drain(..) {
-                    let _ = sock_bg.send_to(&p, peer_addr).await;
-                }
-                if ep.is_closed(local_fd) && pending_write.is_none() {
-                    break;
                 }
             }
-            wake_writer(&write_waker_bg);
+            .await;
+            if let Err(e) = result {
+                let _ = error.set(e.kind());
+            }
         });
-
         Ok((
-            Self {
-                local_addr,
-                _guard: Arc::new(Mutex::new(())),
-            },
+            Self { local_addr },
             WindlordStream {
-                rx: in_rx,
-                tx: cmd_tx,
-                write_waker,
+                rx,
+                tx,
+                completion,
+                failure,
+                max_write: (cfg.send_mem_max as usize).min(65536),
+                state: WriteState::Idle,
                 read_buf: BytesMut::new(),
-                closed: false,
             },
         ))
     }
