@@ -183,6 +183,7 @@ pub struct Stream {
     /// Next allowed paced transmit tick.
     pub pacing_next_time: u64,
     pacing_frac_q32: u32,
+    pacing_phase_ticks: u32,
 
     /// Delayed ACK batch counter.
     ack_pending: u16,
@@ -268,6 +269,7 @@ impl Stream {
             rtt_sample: 0,
             pacing_next_time: now,
             pacing_frac_q32: 0,
+            pacing_phase_ticks: 0,
             ack_pending: 0,
             ack_echo_time: 0,
             ack_echo_pkt_id: 0,
@@ -865,12 +867,23 @@ impl Stream {
     }
 
     #[inline]
-    fn pacing_advance(&mut self, interval_q32: u64) {
+    fn pacing_advance(&mut self, interval_q32: u64, packet_id: u32) {
+        let ticks = interval_q32 >> 32;
+        let phase = if self.fr_active
+            && self.cc.algo() == CongestionAlgo::Prob
+            && u64::from(self.rtt_jitter) < ticks
+        {
+            let seed = packet_id ^ self.iss ^ self.src_fd.rotate_left(16);
+            let mixed = seed.wrapping_mul(0x9E37_79B9);
+            let sample = (mixed ^ (mixed >> 16)).wrapping_mul(0x85EB_CA6B);
+            (ticks * 3 / 4 * u64::from(sample)) >> 32
+        } else {
+            0
+        };
         let frac = u64::from(self.pacing_frac_q32) + (interval_q32 & 0xFFFF_FFFF);
-        self.pacing_next_time = self
-            .pacing_next_time
-            .saturating_add(interval_q32 >> 32)
-            .saturating_add(frac >> 32);
+        let delay = ticks + (frac >> 32) + u64::from(self.pacing_phase_ticks) - phase;
+        self.pacing_next_time = self.pacing_next_time.saturating_add(delay);
+        self.pacing_phase_ticks = phase as u32;
         self.pacing_frac_q32 = frac as u32;
     }
 
@@ -906,7 +919,7 @@ impl Stream {
             u32::from(seg.len),
             false,
         );
-        self.pacing_advance(interval);
+        self.pacing_advance(interval, seg.pkt_id);
         true
     }
 
@@ -917,9 +930,15 @@ impl Stream {
         now: u64,
         sink: &mut S,
     ) {
-        if self.timers.pacing.is_none() && self.pacing_next_time < now {
+        if self.timers.pacing.is_none()
+            && self
+                .pacing_next_time
+                .saturating_add(u64::from(self.pacing_phase_ticks))
+                < now
+        {
             self.pacing_next_time = now;
             self.pacing_frac_q32 = 0;
+            self.pacing_phase_ticks = 0;
             if self.flight == 0 {
                 self.cc.on_tx_start();
             }
@@ -965,7 +984,7 @@ impl Stream {
             if seq_gt(end_seq, self.snd_nxt) {
                 self.snd_nxt = end_seq;
             }
-            self.pacing_advance(interval);
+            self.pacing_advance(interval, seg.pkt_id);
             self.flight = inflight_after;
             sent_any = true;
         }
@@ -1213,6 +1232,7 @@ impl Stream {
                 }
                 self.pacing_next_time = now;
                 self.pacing_frac_q32 = 0;
+                self.pacing_phase_ticks = 0;
                 self.rto = self.rto.saturating_mul(2).min(cfg.rto_max());
                 self.timers.retrans = Some(now.saturating_add(u64::from(self.rto)));
                 self.output_run(cfg, pool, now, sink);
@@ -1784,6 +1804,44 @@ impl Stream {
             self.start_close(StreamState::LastAck, cfg, pool, now, sink);
         } else {
             self.state = StreamState::LastAck;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recovery_phase_is_bounded_and_repaid_without_clock_drift() {
+        let cfg = EngineConfig::WAN_BENCH_DEFAULT;
+        for algo in [
+            CongestionAlgo::Prob,
+            CongestionAlgo::Cubic,
+            CongestionAlgo::Aimd,
+        ] {
+            let mut stream = Stream::new(1, 2, algo, &cfg, 0);
+            stream.fr_active = true;
+            let mut budget = 0u64;
+            let mut shifted = false;
+            for packet in 1..=256 {
+                let interval = if packet % 4 == 0 { 17 } else { 510 };
+                let work = (interval << 32) + (1 << 31);
+                budget += work;
+                stream.pacing_advance(work, packet);
+                let offset = (budget >> 32) - stream.pacing_next_time;
+                assert!(offset <= interval * 3 / 4);
+                shifted |= offset > 0;
+            }
+            assert_eq!(shifted, algo == CongestionAlgo::Prob);
+            stream.rtt_jitter = 510;
+            stream.pacing_advance(510 << 32, 257);
+            budget += 510 << 32;
+            assert_eq!(stream.pacing_next_time, budget >> 32);
+            stream.fr_active = false;
+            stream.rtt_jitter = 0;
+            stream.pacing_advance(1 << 32, 258);
+            assert_eq!(stream.pacing_next_time, (budget >> 32) + 1);
         }
     }
 }

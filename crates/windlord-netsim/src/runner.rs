@@ -765,4 +765,38 @@ mod tests {
         bytes[100] ^= 1;
         assert!(replay(&bytes).is_err());
     }
+
+    #[test]
+    fn prob_policer_fairness() {
+        let sc = SCENARIOS
+            .iter()
+            .find(|s| s.kind == ScenarioKind::Policer && s.nflows == 2)
+            .unwrap();
+        check_fairness(sc, 10.0, 25.0);
+    }
+
+    #[test]
+    fn prob_shallow_fairness() {
+        check_fairness(&shallow(), 18.0, 42.0);
+    }
+
+    fn check_fairness(sc: &ScenarioSpec, minimum: f64, aggregate: f64) {
+        for dt in [0, 1, 1_000_000] {
+            let m = run_flows(
+                sc,
+                Path::new("."),
+                &[CongestionAlgo::Prob],
+                Some(dt),
+                Capture::Live,
+            )
+            .unwrap();
+            assert!(
+                m.jain.unwrap() >= 0.95
+                    && m.min_flow_mbps.unwrap() >= minimum
+                    && m.goodput_mbps.unwrap() >= aggregate
+                    && m.q95_ms <= sc.max_q_ms,
+                "stagger={dt}: {m:?}"
+            );
+        }
+    }
 }
