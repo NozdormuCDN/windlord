@@ -9,10 +9,12 @@
     clippy::must_use_candidate
 )]
 
+mod capture;
 mod events;
 pub mod microbench;
 pub mod netsim;
 pub mod runner;
 
+pub use capture::Capture;
 pub use netsim::{BottleneckMode, NetsimLink, NetsimSlot};
-pub use runner::{BenchResult, SCENARIOS, ScenarioSpec, run_scenario, run_suite};
+pub use runner::{BenchResult, SCENARIOS, ScenarioSpec, run_flows, run_scenario, run_suite};

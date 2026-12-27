@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use windlord::prob::CongestionAlgo;
 use windlord::proto::{Endpoint, EngineConfig, ProtoError, SscpHeader, StreamState};
 
+use crate::Capture;
 use crate::events::Events;
 use crate::netsim::NetsimLink;
 
@@ -371,7 +372,7 @@ pub fn run_scenario(
     traces_dir: &Path,
     cc: CongestionAlgo,
 ) -> Result<BenchResult, String> {
-    run_flows(sc, traces_dir, &[cc], None)
+    run_flows(sc, traces_dir, &[cc], None, Capture::Live)
 }
 
 #[doc = "Cycles algorithms in sender order and optionally spaces long-flow launches in microseconds."]
@@ -380,6 +381,7 @@ pub fn run_flows(
     traces_dir: &Path,
     ccs: &[CongestionAlgo],
     stagger_us: Option<u64>,
+    mut capture: Capture<'_>,
 ) -> Result<BenchResult, String> {
     let mixed = sc.kind == ScenarioKind::Mixed;
     let short_count = if mixed { 50 } else { 0 };
@@ -420,10 +422,14 @@ pub fn run_flows(
     };
     let steady = last_start.max(if warmup < end { warmup } else { end / 2 });
     let mut link = NetsimLink::new(sc.rtt_ms, 0x9E37_79B9_7F4A_7C15);
+    if !matches!(capture, Capture::Live) {
+        let identity = format!("windlord-wan-v1 {sc:?} {ccs:?} {stagger_us:?} {tpm}");
+        capture.value(0, identity.as_bytes(), || 0)?;
+    }
     if sc.kind == ScenarioKind::Policer {
         link.set_policer(0, sc.cap_mbps, sc.burst_kb);
     } else {
-        if sc.kind != ScenarioKind::Shallow {
+        if sc.kind != ScenarioKind::Shallow && !matches!(capture, Capture::Replay(_)) {
             link.load_trace(&traces_dir.join(sc.trace))?;
         }
         link.set_fifo(0, sc.cap_mbps, sc.max_q_ms);
@@ -441,15 +447,23 @@ pub fn run_flows(
     while now < end {
         let now_ms = now as f64 / tpm as f64;
         events.drain(now, &mut ready);
+        let mut failure = None;
         let mut transmit = |packet: &[u8]| {
             let Some(header) = SscpHeader::decode_unchecked(packet) else {
                 return false;
             };
             let dir = usize::from(header.fd & 1 == 0);
             let flow = ((header.fd - FIRST_FD) / 2) as usize;
-            if let Some(ms) = link.transmit_flow(dir, flow, now_ms, (packet.len() + 42) as f64) {
-                let delivery = (ms * tpm as f64).round() as u64;
-                events.schedule(delivery.max(now + 1), packet);
+            match capture.value(now, packet, || {
+                link.transmit_flow(dir, flow, now_ms, (packet.len() + 42) as f64)
+                    .map_or(0, |ms| ((ms * tpm as f64).round() as u64).max(now + 1))
+            }) {
+                Ok(0) => {}
+                Ok(delivery) => events.schedule(delivery, packet),
+                Err(e) => {
+                    failure = Some(e);
+                    return false;
+                }
             }
             true
         };
@@ -506,8 +520,13 @@ pub fn run_flows(
                 ep.free_stream(fd + 1);
             }
         }
+        if let Some(e) = failure {
+            return Err(e);
+        }
         if now == sample {
-            queues.push(link.queue_delay_ms(0, now_ms));
+            let delay =
+                capture.value(now, b"queue", || link.queue_delay_ms(0, now_ms).to_bits())?;
+            queues.push(f64::from_bits(delay));
             sample += 10 * tpm;
         }
         let start = launches.peek().map_or(end, |(t, _)| *t);
@@ -552,16 +571,18 @@ pub fn run_flows(
     } else {
         let received = long.iter().map(|f| f.received).sum::<u64>();
         let amp = if received > 0 {
-            link.tx_bytes(0) as f64 / received as f64
+            capture.value(end, b"bytes", || link.tx_bytes(0))? as f64 / received as f64
         } else {
             0.0
         };
         result.goodput_mbps = goodput;
         result.jain = jain;
         result.q50_ms = Some((queues[queues.len() / 2] * 100.0).round() / 100.0);
-        result.qdrops = Some(link.q_drops(0));
+        result.qdrops = Some(capture.value(end, b"drops", || link.q_drops(0))?);
         result.wire_amp = Some((amp * 1000.0).round() / 1000.0);
     }
+    capture.value(end, b"end", || 0)?;
+    capture.finish()?;
     Ok(result)
 }
 
@@ -711,5 +732,37 @@ mod tests {
             sc.nflows = invalid;
             assert!(run_scenario(&sc, Path::new("."), CongestionAlgo::Prob).is_err());
         }
+    }
+
+    #[test]
+    fn replay_verifies_events_and_requires_an_exact_recording() {
+        let sc = ScenarioSpec {
+            dur_s: 1.2,
+            ..shallow()
+        };
+        let ccs = [CongestionAlgo::Prob, CongestionAlgo::Cubic];
+        let run = |capture| run_flows(&sc, Path::new("."), &ccs, Some(37), capture);
+        let mut bytes = Vec::new();
+        let original = run(Capture::Record(&mut bytes)).unwrap();
+        let replay = |mut input: &[u8]| {
+            run_flows(
+                &sc,
+                Path::new("."),
+                &ccs,
+                Some(37),
+                Capture::Replay(&mut input),
+            )
+        };
+        let copy = replay(&bytes).unwrap();
+        assert_eq!(
+            serde_json::to_string(&original).unwrap(),
+            serde_json::to_string(&copy).unwrap()
+        );
+        assert!(replay(&bytes[..bytes.len() - 1]).is_err());
+        bytes.push(1);
+        assert!(replay(&bytes).is_err());
+        bytes.pop();
+        bytes[100] ^= 1;
+        assert!(replay(&bytes).is_err());
     }
 }

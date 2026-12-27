@@ -2,15 +2,60 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::path::PathBuf;
+use std::fs::File;
+use std::io::{BufReader, BufWriter};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use windlord::prob::CongestionAlgo;
 use windlord_netsim::microbench::{run_integrity_torture, run_simd_microbench};
-use windlord_netsim::runner::{SCENARIOS, run_scenario, run_suite};
+use windlord_netsim::{BenchResult, Capture, SCENARIOS, run_flows, run_suite};
 
-fn parse_cc(s: &str) -> CongestionAlgo {
-    CongestionAlgo::from_name(s).unwrap_or(CongestionAlgo::Prob)
+fn parse_cc(s: &str) -> Result<CongestionAlgo, String> {
+    CongestionAlgo::from_name(s).ok_or_else(|| format!("unknown algorithm: {s}"))
+}
+
+fn single(args: &[String]) -> Result<BenchResult, String> {
+    let [id, dir, names, options @ ..] = args else {
+        return Err("usage: windlord-bench single <id> <traces_dir> <cc[,cc...]> [--flows N] [--stagger-us N] [--record FILE | --replay FILE]".into());
+    };
+    let mut sc = *SCENARIOS
+        .iter()
+        .find(|s| s.id == id)
+        .ok_or_else(|| format!("unknown scenario: {id}"))?;
+    let ccs = names
+        .split(',')
+        .map(parse_cc)
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut stagger = None;
+    let mut file = None;
+    for pair in options.chunks(2) {
+        let [flag, arg] = pair else {
+            return Err(format!("missing argument for {}", pair[0]));
+        };
+        match flag.as_str() {
+            "--flows" => sc.nflows = arg.parse().map_err(|_| "invalid flow count")?,
+            "--stagger-us" => stagger = Some(arg.parse().map_err(|_| "invalid stagger")?),
+            "--record" | "--replay" if file.is_none() => file = Some((flag.as_str(), arg)),
+            _ => return Err(format!("invalid option: {flag}")),
+        }
+    }
+    let run = |capture| run_flows(&sc, Path::new(dir), &ccs, stagger, capture);
+    match file {
+        None => run(Capture::Live),
+        Some(("--record", path)) => {
+            let output = File::create_new(path).map_err(|e| format!("{path}: {e}"))?;
+            let result = run(Capture::Record(&mut BufWriter::new(output)));
+            if result.is_err() {
+                let _ = std::fs::remove_file(path);
+            }
+            result
+        }
+        Some((_, path)) => {
+            let input = File::open(path).map_err(|e| format!("{path}: {e}"))?;
+            run(Capture::Replay(&mut BufReader::new(input)))
+        }
+    }
 }
 
 fn main() -> ExitCode {
@@ -33,8 +78,10 @@ fn main() -> ExitCode {
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(1_073_741_824);
             let loss_ppm: u32 = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(1000);
-            let cc = args.get(4).map_or(CongestionAlgo::Prob, |s| parse_cc(s));
-            match run_integrity_torture(bytes, loss_ppm, cc) {
+            let cc = args
+                .get(4)
+                .map_or(Ok(CongestionAlgo::Prob), |s| parse_cc(s));
+            match cc.and_then(|algo| run_integrity_torture(bytes, loss_ppm, algo)) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
                     eprintln!("FAIL: {e}");
@@ -42,27 +89,16 @@ fn main() -> ExitCode {
                 }
             }
         }
-        "single" => {
-            if args.len() < 5 {
-                eprintln!("usage: windlord-bench single <id> <traces_dir> <cc>");
-                return ExitCode::from(2);
+        "single" => match single(&args[2..]) {
+            Ok(res) => {
+                println!("{}", serde_json::to_string(&res).unwrap_or_default());
+                ExitCode::SUCCESS
             }
-            let Some(sc) = SCENARIOS.iter().find(|s| s.id == args[2]) else {
-                eprintln!("unknown scenario: {}", args[2]);
-                return ExitCode::from(2);
-            };
-            let cc = parse_cc(&args[4]);
-            match run_scenario(sc, &PathBuf::from(&args[3]), cc) {
-                Ok(res) => {
-                    println!("{}", serde_json::to_string(&res).unwrap_or_default());
-                    ExitCode::SUCCESS
-                }
-                Err(e) => {
-                    eprintln!("ERROR: {e}");
-                    ExitCode::FAILURE
-                }
+            Err(e) => {
+                eprintln!("ERROR: {e}");
+                ExitCode::FAILURE
             }
-        }
+        },
         "suite" => {
             let mut traces_dir = PathBuf::from("../SSCP/test/wan_baseline/traces");
             let mut out_dir = PathBuf::from("target/wan_bench");
@@ -90,7 +126,13 @@ fn main() -> ExitCode {
                         i += 2;
                     }
                     "--cc" if i + 1 < args.len() => {
-                        ccs = args[i + 1].split(',').map(parse_cc).collect();
+                        ccs = match args[i + 1].split(',').map(parse_cc).collect() {
+                            Ok(names) => names,
+                            Err(e) => {
+                                eprintln!("{e}");
+                                return ExitCode::from(2);
+                            }
+                        };
                         i += 2;
                     }
                     _ => i += 1,
