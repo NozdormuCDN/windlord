@@ -101,7 +101,7 @@ flowchart TB
 
 ## 📊 实测基准与质量门禁
 
-[WAN benchmark and replay guide](docs/WAN-261227.md) · [Historical benchmark report](docs/BENCHMARK_REPORT.zh-CN.md)
+[WAN benchmark and replay guide](docs/WAN-261228.md) · [Historical benchmark report](docs/BENCHMARK_REPORT.zh-CN.md)
 
 ### 1. 工程与正确性门禁
 
@@ -170,7 +170,7 @@ flowchart TB
 | **`src/proto/`** (`feature = "proto"`) | ✅（`alloc`/`std` 可选） | `#[forbid(unsafe_code)]` | Sans-IO 线缆兼容 `SSCP` 协议栈（`30B` 头、`2048-bit` SACK、`SendWindowSoA`、`RecvAssembler`、4 级 64 叉 FIFO 时间轮、`StaticSlab` / `ArenaPool`） |
 | **`src/quinn.rs`** (`feature = "quinn"`) | `std` | `#[forbid(unsafe_code)]` | 零业务耦合 `quinn-proto 0.11` `Controller` / `ControllerFactory` 适配器、`H3TransportOptions` 与无锁遥测 |
 | **`src/tokio.rs`** (`feature = "tokio"`) | `std` | `#[forbid(unsafe_code)]` | Tokio 异步 UDP 运行时（`AsyncRead + AsyncWrite`）、弱网损伤代理与 C 兼容 `windlord-udp` CLI |
-| **`crates/windlord-netsim`** | `std` | `#![forbid(unsafe_code)]` | [WAN simulation and replay](docs/WAN-261227.md), SIMD benchmarks and `1 GiB` integrity checks |
+| **`crates/windlord-netsim`** | `std` | `#![forbid(unsafe_code)]` | [WAN simulation and replay](docs/WAN-261228.md), SIMD benchmarks and `1 GiB` integrity checks |
 | **`crates/xtask`** | `std` | `#![forbid(unsafe_code)]` | 自动化 CI 门禁：`fmt`、`simd-matrix`、`check-nostd`、`check-ebpf`、`bench-wan`、`ci` |
 | **`ebpf/`** | Linux CO-RE BTF | Verifier-ready | `bpf_tcp_sscp_prob.bpf.c`（`struct_ops` `tcp_congestion_ops`，精确 `104B` `icsk_ca_priv` 布局） |
 

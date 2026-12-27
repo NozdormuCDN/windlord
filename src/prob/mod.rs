@@ -12,12 +12,14 @@ pub mod core;
 pub mod cubic;
 pub mod math;
 pub mod pacer;
+mod response;
 
 pub use aimd::AimdEngine;
 pub use core::{ProbControlCore, ProbEngine, ProbParams, RttSnapshot};
 pub use cubic::CubicEngine;
 pub use math::{icbrt_u128, isqrt_u64, isqrt_u128, logistic_q16};
 pub use pacer::{BudgetPacer, GAIN_ONE_Q16, PACING_SHIFT};
+pub use response::LossResponse;
 
 /// Congestion control algorithm selector matching C `enum sscp_cc_id`.
 #[repr(u8)]
@@ -62,10 +64,12 @@ impl CongestionAlgo {
 /// Unified per-stream congestion controller pairing algorithm state with [`BudgetPacer`].
 #[derive(Clone, Copy, Debug)]
 pub enum CongestionController {
-    /// `104-Byte` `SSCP-PROB` + `16-Byte` `BudgetPacer`.
+    #[doc = "Fixed-point PROB with per-stream loss response and budget pacing."]
     Prob {
         /// Fixed-point PROB engine state.
         engine: ProbEngine,
+        #[doc = "Path noise and loss-limited window state."]
+        response: LossResponse,
         /// Predictive budget pacer.
         pacer: BudgetPacer,
     },
@@ -93,6 +97,7 @@ impl CongestionController {
         match algo {
             CongestionAlgo::Prob => Self::Prob {
                 engine: ProbEngine::new(params),
+                response: LossResponse::default(),
                 pacer,
             },
             CongestionAlgo::Cubic => Self::Cubic {
@@ -149,7 +154,11 @@ impl CongestionController {
     /// Called when a fresh RTT sample arrives.
     #[inline]
     pub fn on_rtt(&mut self, params: ProbParams, snap: RttSnapshot) {
-        if let Self::Prob { engine, .. } = self {
+        if let Self::Prob {
+            engine, response, ..
+        } = self
+        {
+            response.observe(snap);
             ProbControlCore::on_rtt(engine, params, snap.now32, snap.rtt_sample, snap.rtt_base);
         }
     }
@@ -181,7 +190,24 @@ impl CongestionController {
         timeout_count: u16,
     ) {
         match self {
-            Self::Prob { engine, pacer } => {
+            Self::Prob {
+                engine,
+                pacer,
+                response,
+            } => {
+                if acked == 0 {
+                    return;
+                }
+                if fr_active && !response.active() && engine.lost_acc_segs > 0 {
+                    response.on_loss(engine, pacer, params);
+                }
+                if response.active() {
+                    ProbControlCore::observe_ack(engine, params, snap);
+                    if !fr_active {
+                        response.on_ack(engine, params, acked);
+                    }
+                    return;
+                }
                 ProbControlCore::update_pacer_gain(
                     engine,
                     pacer,
@@ -211,7 +237,14 @@ impl CongestionController {
     #[inline]
     pub fn on_loss(&mut self, params: ProbParams, now32: u32) {
         match self {
-            Self::Prob { pacer, .. } => pacer.reset(now32),
+            Self::Prob {
+                engine,
+                pacer,
+                response,
+            } => {
+                response.on_loss(engine, pacer, params);
+                pacer.reset(now32);
+            }
             Self::Cubic { engine, pacer } => {
                 engine.on_loss(params);
                 pacer.reset(now32);
@@ -227,7 +260,7 @@ impl CongestionController {
     #[inline]
     pub fn on_timeout(&mut self, params: ProbParams, now32: u32) {
         match self {
-            Self::Prob { engine, pacer } => {
+            Self::Prob { engine, pacer, .. } => {
                 ProbControlCore::on_timeout(engine);
                 pacer.reset(now32);
             }
@@ -262,14 +295,22 @@ impl CongestionController {
     ) -> (u64, u64) {
         let work = if track_work {
             match self {
-                Self::Prob { engine, pacer } => {
-                    let w = ProbControlCore::pacing_work_q32(
-                        engine,
-                        params,
-                        snap.flight,
-                        snd_wnd,
-                        frag_len,
-                    );
+                Self::Prob {
+                    engine,
+                    pacer,
+                    response,
+                } => {
+                    let w = if response.active() {
+                        (u64::from(frag_len) << PACING_SHIFT) / u64::from(engine.cwnd.max(1))
+                    } else {
+                        ProbControlCore::pacing_work_q32(
+                            engine,
+                            params,
+                            snap.flight,
+                            snd_wnd,
+                            frag_len,
+                        )
+                    };
                     pacer.add_work(w);
                     w
                 }

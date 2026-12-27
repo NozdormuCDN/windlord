@@ -233,6 +233,20 @@ impl ProbEngine {
     pub const fn is_dec_by_loss(&self) -> bool {
         (self.flags & FLAG_DEC_BY_LOSS) != 0
     }
+
+    pub(super) fn loss_window(&self, params: ProbParams) -> Option<(u16, u16)> {
+        let lost = u32::from(self.lost_acc_segs);
+        let total = lost + u32::from(self.deliv_acc_segs);
+        let segments = (self.cwnd / params.mss.max(1) / 4).clamp(8, 512);
+        if total < segments {
+            return None;
+        }
+        let rate = (lost << 16) / total;
+        Some((
+            rate.min(u32::from(u16::MAX)) as u16,
+            total.min(u32::from(u16::MAX)) as u16,
+        ))
+    }
 }
 
 /// Transport- and storage-agnostic pure fixed-point `SSCP-PROB` operators.
@@ -590,21 +604,19 @@ impl ProbControlCore {
         };
     }
 
+    pub(super) fn observe_ack(e: &mut ProbEngine, params: ProbParams, snap: RttSnapshot) {
+        Self::update_loss(e, params);
+        Self::eval(e, params, snap);
+    }
+
     /// Closes a 1/4-RTT loss outcome window if enough segments have been observed.
     #[inline]
     fn update_loss(e: &mut ProbEngine, params: ProbParams) {
-        let deliv = u32::from(e.deliv_acc_segs);
-        let lost = u32::from(e.lost_acc_segs);
-        let total = deliv.saturating_add(lost);
-
-        let wnd = ((e.cwnd / params.mss.max(1)) >> 2).clamp(8, 512);
-        if total < wnd {
+        let Some((p_sample, total)) = e.loss_window(params) else {
             return;
-        }
+        };
 
-        let p_raw = ((u64::from(lost) << 16) / u64::from(total)).min(65535);
-        let p_sample = p_raw as u16;
-        e.loss_wnd_segs = total.min(u32::from(u16::MAX)) as u16;
+        e.loss_wnd_segs = total;
 
         let mut w_sample = e.cwnd;
         if e.win_f_cnt > 0 {
@@ -870,8 +882,7 @@ impl ProbControlCore {
         if acked == 0 {
             return;
         }
-        Self::update_loss(e, params);
-        Self::eval(e, params, snap);
+        Self::observe_ack(e, params, snap);
         Self::update_phase(e, pacer, params, snap);
 
         let w_min = CWND_MIN_SEGS.saturating_mul(params.mss);

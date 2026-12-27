@@ -766,13 +766,16 @@ mod tests {
         assert!(replay(&bytes).is_err());
     }
 
-    #[test]
-    fn prob_policer_fairness() {
-        let sc = SCENARIOS
+    fn policer() -> ScenarioSpec {
+        *SCENARIOS
             .iter()
             .find(|s| s.kind == ScenarioKind::Policer && s.nflows == 2)
-            .unwrap();
-        check_fairness(sc, 10.0, 25.0);
+            .unwrap()
+    }
+
+    #[test]
+    fn prob_policer_fairness() {
+        check_fairness(&policer(), 10.0, 25.0);
     }
 
     #[test]
@@ -798,5 +801,48 @@ mod tests {
                 "stagger={dt}: {m:?}"
             );
         }
+    }
+
+    #[test]
+    fn coexistence_with_loss_based_senders() {
+        for sc in [policer(), shallow()] {
+            for peer in [CongestionAlgo::Cubic, CongestionAlgo::Aimd] {
+                for ccs in [[CongestionAlgo::Prob, peer], [peer, CongestionAlgo::Prob]] {
+                    for dt in [0, 1, 1_000_000] {
+                        let m =
+                            run_flows(&sc, Path::new("."), &ccs, Some(dt), Capture::Live).unwrap();
+                        let (jain, share) = if dt == 0 { (0.9, 0.25) } else { (0.8, 0.2) };
+                        assert!(
+                            m.jain.unwrap() >= jain
+                                && m.min_flow_mbps.unwrap() >= sc.cap_mbps * share
+                                && m.goodput_mbps.unwrap() >= sc.cap_mbps * 0.75
+                                && m.q95_ms <= sc.max_q_ms,
+                            "{} {ccs:?} stagger={dt}: {m:?}",
+                            sc.id
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn coexistence_under_simultaneous_start() {
+        let sc = ScenarioSpec {
+            nflows: 256,
+            ..policer()
+        };
+        let m = run_scenario(&sc, Path::new("."), CongestionAlgo::Prob).unwrap();
+        let active = m.flow_mbps.iter().filter(|r| **r > 0.0).count();
+        assert_eq!(active, sc.nflows);
+        assert!(
+            m.jain.unwrap() >= 0.98
+                && m.goodput_mbps.unwrap() >= sc.cap_mbps * 0.85
+                && m.flow_mbps
+                    .iter()
+                    .all(|r| *r >= sc.cap_mbps / (2 * sc.nflows) as f64)
+                && m.wire_amp.unwrap() < 1.5,
+            "{m:?}"
+        );
     }
 }
