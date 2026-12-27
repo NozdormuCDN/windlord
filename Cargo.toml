@@ -15,11 +15,13 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/NozdormuCDN/windlord"
+keywords = ["congestion-control", "quic", "networking", "no-std", "simd"]
+categories = ["network-programming", "no-std"]
 
 [workspace.dependencies]
-windlord-simd = { path = "crates/windlord-simd" }
-windlord-prob = { path = "crates/windlord-prob" }
-windlord-proto = { path = "crates/windlord-proto" }
+windlord-simd = { version = "0.1.0", path = "crates/windlord-simd" }
+windlord-prob = { version = "0.1.0", path = "crates/windlord-prob" }
+windlord-proto = { version = "0.1.0", path = "crates/windlord-proto" }
 
 bytes = "1.12"
 quinn-proto = { version = "0.11.19", default-features = false }

@@ -1,9 +1,13 @@
 [package]
 name = "windlord-tokio"
+description = "Tokio async UDP stream runtime (AsyncRead/AsyncWrite) for the Windlord SSCP protocol stack."
+readme = "../../README.md"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [dependencies]
 windlord-prob = { workspace = true }

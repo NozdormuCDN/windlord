@@ -1,9 +1,13 @@
 [package]
 name = "windlord-simd"
+description = "Runtime-dispatched 6-ISA SIMD kernels (cksum, SACK, RACK, reassembly) for the Windlord transport stack."
+readme = "../../README.md"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [features]
 default = ["std"]

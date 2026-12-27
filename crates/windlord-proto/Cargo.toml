@@ -1,9 +1,13 @@
 [package]
 name = "windlord-proto"
+description = "Sans-IO SSCP reliable UDP stream protocol stack powered by windlord-prob and windlord-simd."
+readme = "../../README.md"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [features]
 default = ["std"]
