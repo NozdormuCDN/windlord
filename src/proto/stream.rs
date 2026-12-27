@@ -869,7 +869,8 @@ impl Stream {
     #[inline]
     fn pacing_advance(&mut self, interval_q32: u64, packet_id: u32) {
         let ticks = interval_q32 >> 32;
-        let phase = if self.fr_active
+        let initial_timeout = self.timeout_count != 0 && self.delivered_cnt == 0;
+        let phase = if (self.fr_active || initial_timeout)
             && self.cc.algo() == CongestionAlgo::Prob
             && u64::from(self.rtt_jitter) < ticks
         {
@@ -1811,6 +1812,21 @@ impl Stream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn first_flight_timeout_breaks_synchronized_retries() {
+        let cfg = EngineConfig::WAN_BENCH_DEFAULT;
+        let mut first = Stream::new(1, 2, CongestionAlgo::Prob, &cfg, 0);
+        let mut second = Stream::new(3, 4, CongestionAlgo::Prob, &cfg, 0);
+        for stream in [&mut first, &mut second] {
+            stream.timeout_count = 1;
+            stream.pacing_advance(10_000 << 32, 1);
+        }
+        assert_ne!(first.pacing_next_time, second.pacing_next_time);
+        first.delivered_cnt = 1;
+        first.pacing_advance(10_000 << 32, 2);
+        assert_eq!(first.pacing_next_time, 20_000);
+    }
 
     #[test]
     fn recovery_phase_is_bounded_and_repaid_without_clock_drift() {
