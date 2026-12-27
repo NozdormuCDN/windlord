@@ -46,10 +46,17 @@ impl LossResponse {
         let reduced = if self.active() {
             (u64::from(engine.cwnd) * 4 / 5) as u32
         } else {
-            let Some((lost, total)) = engine.loss_window(params) else {
+            let Some((rate, _)) = engine.loss_window(params) else {
                 return;
             };
-            if lost < 4 || lost * 4 < total {
+            let rising = engine.loss_wnd_segs != 0 && rate > engine.last_p_q16;
+            let stable =
+                engine.rtt_env_prev.abs_diff(engine.rtt_env_curr) <= engine.rtt_env_curr / 64;
+            let threshold = if rising && stable { 1 << 14 } else { 1 << 15 };
+            if engine.lost_acc_segs < 4
+                || rate < threshold
+                || rate <= engine.p_ema_q16.saturating_mul(2)
+            {
                 return;
             }
             engine.cwnd / 2
@@ -111,6 +118,23 @@ mod tests {
         cc.on_loss(params, 1);
         cc.on_ack(params, snap, 7 * params.mss, true, 0);
         assert!(cc.cwnd() >= initial);
+    }
+
+    #[test]
+    fn sustained_background_loss_does_not_pin_the_window_at_its_floor() {
+        let params = ProbParams::WAN_BENCH_DEFAULT;
+        let mut cc = CongestionController::new(CongestionAlgo::Prob, params, 0);
+        let mut snap = stable_rtt();
+        let initial = cc.cwnd();
+        for _ in 0..32 {
+            snap.now32 += snap.srtt;
+            cc.on_rtt(params, snap);
+            cc.record_outcomes(12, 4);
+            cc.on_loss(params, snap.now32);
+            cc.on_ack(params, snap, 11 * params.mss, true, 0);
+            cc.on_ack(params, snap, params.mss, false, 0);
+        }
+        assert!(cc.cwnd() > initial, "cwnd={}", cc.cwnd());
     }
 
     #[test]

@@ -234,11 +234,18 @@ impl ProbEngine {
         (self.flags & FLAG_DEC_BY_LOSS) != 0
     }
 
-    pub(super) fn loss_window(&self, params: ProbParams) -> Option<(u32, u32)> {
+    pub(super) fn loss_window(&self, params: ProbParams) -> Option<(u16, u16)> {
         let lost = u32::from(self.lost_acc_segs);
         let total = lost + u32::from(self.deliv_acc_segs);
         let segments = (self.cwnd / params.mss.max(1) / 4).clamp(8, 512);
-        (total >= segments).then_some((lost, total))
+        if total < segments {
+            return None;
+        }
+        let rate = (lost << 16) / total;
+        Some((
+            rate.min(u32::from(u16::MAX)) as u16,
+            total.min(u32::from(u16::MAX)) as u16,
+        ))
     }
 }
 
@@ -605,13 +612,11 @@ impl ProbControlCore {
     /// Closes a 1/4-RTT loss outcome window if enough segments have been observed.
     #[inline]
     fn update_loss(e: &mut ProbEngine, params: ProbParams) {
-        let Some((lost, total)) = e.loss_window(params) else {
+        let Some((p_sample, total)) = e.loss_window(params) else {
             return;
         };
 
-        let p_raw = ((u64::from(lost) << 16) / u64::from(total)).min(65535);
-        let p_sample = p_raw as u16;
-        e.loss_wnd_segs = total.min(u32::from(u16::MAX)) as u16;
+        e.loss_wnd_segs = total;
 
         let mut w_sample = e.cwnd;
         if e.win_f_cnt > 0 {
