@@ -1,4 +1,4 @@
-//! Exact port of `SSCP/test/wan_baseline/wan_bench.c` and the 29-case suite runner.
+#![doc = "Deterministic WAN benchmark scenarios and event driver."]
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -7,8 +7,9 @@ use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 use windlord::prob::CongestionAlgo;
-use windlord::proto::{Endpoint, EngineConfig, StreamState};
+use windlord::proto::{Endpoint, EngineConfig, ProtoError, SscpHeader, StreamState};
 
+use crate::events::Events;
 use crate::netsim::NetsimLink;
 
 /// Scenario category matching `run_wan_baseline.py`.
@@ -26,7 +27,7 @@ pub enum ScenarioKind {
     Multiflow,
 }
 
-/// One scenario specification from the 29-case real-WAN suite.
+#[doc = "WAN scenario specification."]
 #[derive(Clone, Copy, Debug)]
 pub struct ScenarioSpec {
     /// Scenario id (e.g. `R01_clean_5g`).
@@ -51,296 +52,202 @@ pub struct ScenarioSpec {
     pub desc: &'static str,
 }
 
-/// Full 29-case real-WAN golden dataset matching `SSCP/test/wan_baseline/run_wan_baseline.py`.
+const fn single(
+    id: &'static str,
+    trace: &'static str,
+    dur_s: f64,
+    desc: &'static str,
+) -> ScenarioSpec {
+    ScenarioSpec {
+        id,
+        kind: ScenarioKind::Single,
+        trace,
+        nflows: 1,
+        dur_s,
+        cap_mbps: 100.0,
+        rtt_ms: 180.0,
+        burst_kb: 0.0,
+        max_q_ms: 250.0,
+        desc,
+    }
+}
+
+#[doc = "Scenario catalog matching SSCP's run_wan_baseline.py."]
 pub const SCENARIOS: &[ScenarioSpec] = &[
-    ScenarioSpec {
-        id: "R01_clean_5g",
-        kind: ScenarioKind::Single,
-        trace: "R01_clean_5g.csv",
-        nflows: 1,
-        dur_s: 120.0,
-        cap_mbps: 100.0,
-        rtt_ms: 180.0,
-        burst_kb: 0.0,
-        max_q_ms: 250.0,
-        desc: "Clean 5G (0.0% loss, 195ms)",
-    },
-    ScenarioSpec {
-        id: "R19_phone_morning",
-        kind: ScenarioKind::Single,
-        trace: "R19_phone_morning.csv",
-        nflows: 1,
-        dur_s: 120.0,
-        cap_mbps: 100.0,
-        rtt_ms: 180.0,
-        burst_kb: 0.0,
-        max_q_ms: 250.0,
-        desc: "Phone Hotspot Morning (0.2% loss)",
-    },
-    ScenarioSpec {
-        id: "R14_home_wifi_ripple",
-        kind: ScenarioKind::Single,
-        trace: "R14_home_wifi_ripple.csv",
-        nflows: 1,
-        dur_s: 120.0,
-        cap_mbps: 100.0,
-        rtt_ms: 180.0,
-        burst_kb: 0.0,
-        max_q_ms: 250.0,
-        desc: "Home WiFi 50ms Ripple + Blackout (3.7%)",
-    },
-    ScenarioSpec {
-        id: "R24_subpoisson_7pct",
-        kind: ScenarioKind::Single,
-        trace: "R24_subpoisson_7pct.csv",
-        nflows: 1,
-        dur_s: 120.0,
-        cap_mbps: 100.0,
-        rtt_ms: 180.0,
-        burst_kb: 0.0,
-        max_q_ms: 250.0,
-        desc: "Sub-Poisson 7.5% Dropper (0.34x iid)",
-    },
-    ScenarioSpec {
-        id: "R32_usb_subpoisson_7pct",
-        kind: ScenarioKind::Single,
-        trace: "R32_usb_subpoisson_7pct.csv",
-        nflows: 1,
-        dur_s: 120.0,
-        cap_mbps: 100.0,
-        rtt_ms: 180.0,
-        burst_kb: 0.0,
-        max_q_ms: 250.0,
-        desc: "USB 5G Extreme Sub-Poisson 8.1% (maxB=2)",
-    },
-    ScenarioSpec {
-        id: "R26_peak_9pct",
-        kind: ScenarioKind::Single,
-        trace: "R26_peak_9pct.csv",
-        nflows: 1,
-        dur_s: 120.0,
-        cap_mbps: 100.0,
-        rtt_ms: 180.0,
-        burst_kb: 0.0,
-        max_q_ms: 250.0,
-        desc: "Evening Peak 9.4% Fast Lane",
-    },
-    ScenarioSpec {
-        id: "R08_office_wifi_peak",
-        kind: ScenarioKind::Single,
-        trace: "R08_office_wifi_peak.csv",
-        nflows: 1,
-        dur_s: 120.0,
-        cap_mbps: 100.0,
-        rtt_ms: 180.0,
-        burst_kb: 0.0,
-        max_q_ms: 250.0,
-        desc: "Office WiFi Peak (9.6% bursty)",
-    },
-    ScenarioSpec {
-        id: "R07_usb_peak",
-        kind: ScenarioKind::Single,
-        trace: "R07_usb_peak.csv",
-        nflows: 1,
-        dur_s: 120.0,
-        cap_mbps: 100.0,
-        rtt_ms: 180.0,
-        burst_kb: 0.0,
-        max_q_ms: 250.0,
-        desc: "Home USB 5G Peak (22:00)",
-    },
-    ScenarioSpec {
-        id: "R17_2000_step_onset",
-        kind: ScenarioKind::Single,
-        trace: "R17_2000_step_onset.csv",
-        nflows: 1,
-        dur_s: 130.0,
-        cap_mbps: 100.0,
-        rtt_ms: 180.0,
-        burst_kb: 0.0,
-        max_q_ms: 250.0,
-        desc: "20:00 Exact Step-Onset (+89ms, 0->47%)",
-    },
-    ScenarioSpec {
-        id: "R21_2300_step_off",
-        kind: ScenarioKind::Single,
-        trace: "R21_2300_step_off.csv",
-        nflows: 1,
-        dur_s: 170.0,
-        cap_mbps: 100.0,
-        rtt_ms: 180.0,
-        burst_kb: 0.0,
-        max_q_ms: 250.0,
-        desc: "23:00 Exact Step-Off (-92ms, 47->0%)",
-    },
-    ScenarioSpec {
-        id: "R38_home_wifi_stepoff",
-        kind: ScenarioKind::Single,
-        trace: "R38_home_wifi_stepoff.csv",
-        nflows: 1,
-        dur_s: 170.0,
-        cap_mbps: 100.0,
-        rtt_ms: 180.0,
-        burst_kb: 0.0,
-        max_q_ms: 250.0,
-        desc: "Home WiFi 23:00 Step-Off (-93ms, 48->3%)",
-    },
-    ScenarioSpec {
-        id: "R39_overnight_tier2_to_1",
-        kind: ScenarioKind::Single,
-        trace: "R39_overnight_tier2_to_1.csv",
-        nflows: 1,
-        dur_s: 170.0,
-        cap_mbps: 100.0,
-        rtt_ms: 180.0,
-        burst_kb: 0.0,
-        max_q_ms: 250.0,
-        desc: "Overnight SlowBucket Step-Down (58->33%)",
-    },
-    ScenarioSpec {
-        id: "R55_inverse_step_onset",
-        kind: ScenarioKind::Single,
-        trace: "R55_inverse_step_onset.csv",
-        nflows: 1,
-        dur_s: 170.0,
-        cap_mbps: 100.0,
-        rtt_ms: 180.0,
-        burst_kb: 0.0,
-        max_q_ms: 250.0,
-        desc: "Post-23:00 Inverse Step-Onset (+119ms, 2->38%)",
-    },
-    ScenarioSpec {
-        id: "R57_tier1_to_tier2_61pct",
-        kind: ScenarioKind::Single,
-        trace: "R57_tier1_to_tier2_61pct.csv",
-        nflows: 1,
-        dur_s: 170.0,
-        cap_mbps: 100.0,
-        rtt_ms: 180.0,
-        burst_kb: 0.0,
-        max_q_ms: 250.0,
-        desc: "20:00 Tier-1->Tier-2 Step-Onset (+80ms, 37->61%)",
-    },
-    ScenarioSpec {
-        id: "R40_predawn_lowjitter_21pct",
-        kind: ScenarioKind::Single,
-        trace: "R40_predawn_lowjitter_21pct.csv",
-        nflows: 1,
-        dur_s: 120.0,
-        cap_mbps: 100.0,
-        rtt_ms: 180.0,
-        burst_kb: 0.0,
-        max_q_ms: 250.0,
-        desc: "Pre-Dawn Low-Jitter Pure Loss (26.0%)",
-    },
-    ScenarioSpec {
-        id: "R25_usb_1s_bloat",
-        kind: ScenarioKind::Single,
-        trace: "R25_usb_1s_bloat.csv",
-        nflows: 1,
-        dur_s: 120.0,
-        cap_mbps: 100.0,
-        rtt_ms: 180.0,
-        burst_kb: 0.0,
-        max_q_ms: 250.0,
-        desc: "Extreme 1.0-2.4s Cellular Bufferbloat",
-    },
-    ScenarioSpec {
-        id: "R43_office_wifi_ul_burst",
-        kind: ScenarioKind::Single,
-        trace: "R43_office_wifi_ul_burst.csv",
-        nflows: 1,
-        dur_s: 120.0,
-        cap_mbps: 100.0,
-        rtt_ms: 180.0,
-        burst_kb: 0.0,
-        max_q_ms: 250.0,
-        desc: "Office 5G WiFi UL Burst Stalls (5.1%, 1.75s)",
-    },
-    ScenarioSpec {
-        id: "R44_office_wifi_iid14pct",
-        kind: ScenarioKind::Single,
-        trace: "R44_office_wifi_iid14pct.csv",
-        nflows: 1,
-        dur_s: 120.0,
-        cap_mbps: 100.0,
-        rtt_ms: 180.0,
-        burst_kb: 0.0,
-        max_q_ms: 250.0,
-        desc: "Office 5G WiFi Pure i.i.d. 13.5% DL",
-    },
-    ScenarioSpec {
-        id: "R46_office_wifi_peak10pct",
-        kind: ScenarioKind::Single,
-        trace: "R46_office_wifi_peak10pct.csv",
-        nflows: 1,
-        dur_s: 120.0,
-        cap_mbps: 100.0,
-        rtt_ms: 180.0,
-        burst_kb: 0.0,
-        max_q_ms: 250.0,
-        desc: "Office 5G WiFi Peak Low-Jitter (10.1%)",
-    },
-    ScenarioSpec {
-        id: "R61_bipkt_overnight_blk9s",
-        kind: ScenarioKind::Single,
-        trace: "R61_bipkt_overnight_blk9s.csv",
-        nflows: 1,
-        dur_s: 140.0,
-        cap_mbps: 100.0,
-        rtt_ms: 180.0,
-        burst_kb: 0.0,
-        max_q_ms: 250.0,
-        desc: "Bi-Packet 1ms-i.i.d. 20% + 9.5s Blackout",
-    },
-    ScenarioSpec {
-        id: "R63_bipkt_peak_ge24ms",
-        kind: ScenarioKind::Single,
-        trace: "R63_bipkt_peak_ge24ms.csv",
-        nflows: 1,
-        dur_s: 120.0,
-        cap_mbps: 100.0,
-        rtt_ms: 180.0,
-        burst_kb: 0.0,
-        max_q_ms: 250.0,
-        desc: "Bi-Packet Peak CTMC-GE (8.6%, tau=24ms)",
-    },
-    ScenarioSpec {
-        id: "R64_bipkt_tier1_to_2_exc",
-        kind: ScenarioKind::Single,
-        trace: "R64_bipkt_tier1_to_2_excursion.csv",
-        nflows: 1,
-        dur_s: 300.0,
-        cap_mbps: 100.0,
-        rtt_ms: 180.0,
-        burst_kb: 0.0,
-        max_q_ms: 250.0,
-        desc: "Bi-Packet 1ms-i.i.d. 36% +/-84ms Excursion",
-    },
-    ScenarioSpec {
-        id: "R67_bipkt_midnight_ge14ms",
-        kind: ScenarioKind::Single,
-        trace: "R67_bipkt_midnight_ge14ms.csv",
-        nflows: 1,
-        dur_s: 140.0,
-        cap_mbps: 100.0,
-        rtt_ms: 180.0,
-        burst_kb: 0.0,
-        max_q_ms: 250.0,
-        desc: "Bi-Packet Midnight CTMC-GE (8.4%, tau=14ms) + 3.4s Blackout",
-    },
-    ScenarioSpec {
-        id: "R69_bipkt_clean_ul_blk3s",
-        kind: ScenarioKind::Single,
-        trace: "R69_bipkt_clean_ul_blk3s.csv",
-        nflows: 1,
-        dur_s: 140.0,
-        cap_mbps: 100.0,
-        rtt_ms: 180.0,
-        burst_kb: 0.0,
-        max_q_ms: 250.0,
-        desc: "Bi-Packet Clean 0% DL + Periodic 3.2s UL Freeze",
-    },
+    single(
+        "R01_clean_5g",
+        "R01_clean_5g.csv",
+        120.0,
+        "Clean 5G (0.0% loss, 195ms)",
+    ),
+    single(
+        "R19_phone_morning",
+        "R19_phone_morning.csv",
+        120.0,
+        "Phone Hotspot Morning (0.2% loss)",
+    ),
+    single(
+        "R14_home_wifi_ripple",
+        "R14_home_wifi_ripple.csv",
+        120.0,
+        "Home WiFi 50ms Ripple + Blackout (3.7%)",
+    ),
+    single(
+        "R24_subpoisson_7pct",
+        "R24_subpoisson_7pct.csv",
+        120.0,
+        "Sub-Poisson 7.5% Dropper (0.34x iid)",
+    ),
+    single(
+        "R32_usb_subpoisson_7pct",
+        "R32_usb_subpoisson_7pct.csv",
+        120.0,
+        "USB 5G Extreme Sub-Poisson 8.1% (maxB=2)",
+    ),
+    single(
+        "R26_peak_9pct",
+        "R26_peak_9pct.csv",
+        120.0,
+        "Evening Peak 9.4% Fast Lane",
+    ),
+    single(
+        "R08_office_wifi_peak",
+        "R08_office_wifi_peak.csv",
+        120.0,
+        "Office WiFi Peak (9.6% bursty)",
+    ),
+    single(
+        "R07_usb_peak",
+        "R07_usb_peak.csv",
+        120.0,
+        "Home USB 5G Peak (22:00)",
+    ),
+    single(
+        "R17_2000_step_onset",
+        "R17_2000_step_onset.csv",
+        130.0,
+        "20:00 Exact Step-Onset (+89ms, 0->47%)",
+    ),
+    single(
+        "R21_2300_step_off",
+        "R21_2300_step_off.csv",
+        170.0,
+        "23:00 Exact Step-Off (-92ms, 47->0%)",
+    ),
+    single(
+        "R38_home_wifi_stepoff",
+        "R38_home_wifi_stepoff.csv",
+        170.0,
+        "Home WiFi 23:00 Step-Off (-93ms, 48->3%)",
+    ),
+    single(
+        "R39_overnight_tier2_to_1",
+        "R39_overnight_tier2_to_1.csv",
+        170.0,
+        "Overnight SlowBucket Step-Down (58->33%)",
+    ),
+    single(
+        "R55_inverse_step_onset",
+        "R55_inverse_step_onset.csv",
+        170.0,
+        "Post-23:00 Inverse Step-Onset (+119ms, 2->38%)",
+    ),
+    single(
+        "R57_tier1_to_tier2_61pct",
+        "R57_tier1_to_tier2_61pct.csv",
+        170.0,
+        "20:00 Tier-1->Tier-2 Step-Onset (+80ms, 37->61%)",
+    ),
+    single(
+        "R40_predawn_lowjitter_21pct",
+        "R40_predawn_lowjitter_21pct.csv",
+        120.0,
+        "Pre-Dawn Low-Jitter Pure Loss (26.0%)",
+    ),
+    single(
+        "R25_usb_1s_bloat",
+        "R25_usb_1s_bloat.csv",
+        120.0,
+        "Extreme 1.0-2.4s Cellular Bufferbloat",
+    ),
+    single(
+        "R43_office_wifi_ul_burst",
+        "R43_office_wifi_ul_burst.csv",
+        120.0,
+        "Office 5G WiFi UL Burst Stalls (5.1%, 1.75s)",
+    ),
+    single(
+        "R44_office_wifi_iid14pct",
+        "R44_office_wifi_iid14pct.csv",
+        120.0,
+        "Office 5G WiFi Pure i.i.d. 13.5% DL",
+    ),
+    single(
+        "R46_office_wifi_peak10pct",
+        "R46_office_wifi_peak10pct.csv",
+        120.0,
+        "Office 5G WiFi Peak Low-Jitter (10.1%)",
+    ),
+    single(
+        "R61_bipkt_overnight_blk9s",
+        "R61_bipkt_overnight_blk9s.csv",
+        140.0,
+        "Bi-Packet 1ms-i.i.d. 20% + 9.5s Blackout",
+    ),
+    single(
+        "R63_bipkt_peak_ge24ms",
+        "R63_bipkt_peak_ge24ms.csv",
+        120.0,
+        "Bi-Packet Peak CTMC-GE (8.6%, tau=24ms)",
+    ),
+    single(
+        "R64_bipkt_tier1_to_2_exc",
+        "R64_bipkt_tier1_to_2_excursion.csv",
+        300.0,
+        "Bi-Packet 1ms-i.i.d. 36% +/-84ms Excursion",
+    ),
+    single(
+        "R67_bipkt_midnight_ge14ms",
+        "R67_bipkt_midnight_ge14ms.csv",
+        140.0,
+        "Bi-Packet Midnight CTMC-GE (8.4%, tau=14ms) + 3.4s Blackout",
+    ),
+    single(
+        "R69_bipkt_clean_ul_blk3s",
+        "R69_bipkt_clean_ul_blk3s.csv",
+        140.0,
+        "Bi-Packet Clean 0% DL + Periodic 3.2s UL Freeze",
+    ),
+    single(
+        "R70_bipkt_clean_dlbloat",
+        "R70_bipkt_clean_dlbloat1460ms.csv",
+        140.0,
+        "Clean downlink with bufferbloat waves",
+    ),
+    single(
+        "R71_bipkt_midday_step_ge20",
+        "R71_bipkt_midday_step_ge20ms.csv",
+        180.0,
+        "Midday delay step with burst loss and uplink blackout",
+    ),
+    single(
+        "R72_bipkt_direct_wifi_7pct",
+        "R72_bipkt_direct_wifi_7pct.csv",
+        140.0,
+        "Direct Wi-Fi with 7.7% downlink loss",
+    ),
+    single(
+        "R73_bipkt_peak_step_onset",
+        "R73_bipkt_peak_step_onset.csv",
+        170.0,
+        "Peak-hour delay and loss onset",
+    ),
+    single(
+        "R74_bipkt_peak_step_off",
+        "R74_bipkt_peak_step_off.csv",
+        170.0,
+        "Peak-hour delay and loss recovery",
+    ),
     ScenarioSpec {
         id: "P1_policer_1F_30M",
         kind: ScenarioKind::Policer,
@@ -423,6 +330,9 @@ pub struct BenchResult {
     /// Minimum per-flow throughput in Mbps.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub min_flow_mbps: Option<f64>,
+    #[doc = "Steady-state long-flow goodput in sender order, in Mbps."]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub flow_mbps: Vec<f64>,
     /// Total FIFO queue drops.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub qdrops: Option<u64>,
@@ -443,479 +353,216 @@ pub struct BenchResult {
     pub fct_p95_ms: Option<f64>,
 }
 
-const WHEEL_SIZE: usize = 65_536;
-const WHEEL_MASK: usize = WHEEL_SIZE - 1;
+const FIRST_FD: u32 = 100;
+const SHORT_BYTES: u64 = 256 * 1024;
 
-struct Wheel {
-    buckets: Vec<Vec<Vec<u8>>>,
-    last_deliv: [[u64; 128]; 2],
+#[derive(Default)]
+struct Flow {
+    start: u64,
+    sent: u64,
+    received: u64,
+    steady: u64,
+    completed_ms: Option<f64>,
 }
 
-impl Wheel {
-    fn new() -> Self {
-        Self {
-            buckets: (0..WHEEL_SIZE).map(|_| Vec::new()).collect(),
-            last_deliv: [[0; 128]; 2],
-        }
-    }
-
-    #[inline]
-    fn route_pkt(pkt: &[u8], n_long: usize) -> Option<(usize, usize)> {
-        if pkt.len() < 16 {
-            return None;
-        }
-        let dst = u32::from_be_bytes([pkt[12], pkt[13], pkt[14], pkt[15]]);
-        // Sender FDs are even (100+2i, 300+2j); receiver FDs are odd (101+2i, 301+2j).
-        // Odd dst => Sender -> Receiver (forward/downlink, dir = 0).
-        // Even dst => Receiver -> Sender (reverse/uplink, dir = 1).
-        let dir = usize::from((dst & 1) == 0);
-        let fid = if dst >= 300 {
-            n_long + ((dst - 300) / 2) as usize
-        } else {
-            ((dst.saturating_sub(100)) / 2) as usize
-        };
-        Some((dir, fid))
-    }
-
-    #[inline]
-    fn send(
-        &mut self,
-        link: &mut NetsimLink,
-        dir: usize,
-        fid: usize,
-        now_tick: u64,
-        tick_scale: u64,
-        pkt: &[u8],
-    ) {
-        let now_ms = (now_tick as f64) / (tick_scale as f64);
-        let wire_len = (pkt.len() as f64) + 42.0;
-        let Some(deliv_ms) = link.transmit(dir, now_ms, wire_len) else {
-            return;
-        };
-        let mut deliv = (deliv_ms * (tick_scale as f64) + 0.5) as u64;
-        if deliv <= now_tick {
-            deliv = now_tick + 1;
-        }
-        let f = fid & 127;
-        if deliv < self.last_deliv[dir][f] {
-            deliv = self.last_deliv[dir][f];
-        }
-        self.last_deliv[dir][f] = deliv;
-        let slot = (deliv as usize) & WHEEL_MASK;
-        self.buckets[slot].push(pkt.to_vec());
-    }
-}
-
-/// Runs a single scenario for one congestion control algorithm.
+#[doc = "Runs a benchmark with a single congestion algorithm."]
 pub fn run_scenario(
     sc: &ScenarioSpec,
     traces_dir: &Path,
     cc: CongestionAlgo,
 ) -> Result<BenchResult, String> {
+    run_flows(sc, traces_dir, &[cc], None)
+}
+
+#[doc = "Cycles algorithms in sender order and optionally spaces long-flow launches in microseconds."]
+pub fn run_flows(
+    sc: &ScenarioSpec,
+    traces_dir: &Path,
+    ccs: &[CongestionAlgo],
+    stagger_us: Option<u64>,
+) -> Result<BenchResult, String> {
+    let mixed = sc.kind == ScenarioKind::Mixed;
+    let short_count = if mixed { 50 } else { 0 };
+    if !(1..=256 - short_count).contains(&sc.nflows) || ccs.is_empty() || ccs.len() > sc.nflows {
+        return Err(
+            "expected 1..=256 total flows and one or more algorithms for the long flows".into(),
+        );
+    }
+    let cfg = EngineConfig::WAN_BENCH_DEFAULT;
+    let tpm = u64::from(cfg.tick_scale);
+    let second = 1000 * tpm;
+    let end = (sc.dur_s * second as f64).round() as u64;
+    if !sc.dur_s.is_finite() || end == 0 || end == u64::MAX {
+        return Err("invalid scenario duration".into());
+    }
+    let mut starts = Vec::new();
+    for i in 0..sc.nflows {
+        let time = match stagger_us {
+            Some(dt) => dt.saturating_mul(i as u64),
+            None if sc.kind == ScenarioKind::Multiflow => (i * 4 / sc.nflows) as u64 * 15 * second,
+            None => 0,
+        };
+        if time >= end {
+            return Err("long-flow start exceeds scenario duration".into());
+        }
+        starts.push((time, i));
+    }
+    let last_start = starts[sc.nflows - 1].0;
+    for i in 0..short_count {
+        starts.push(((10 + 2 * i as u64) * second, sc.nflows + i));
+    }
+    starts.sort_unstable();
+    let warmup = match sc.kind {
+        ScenarioKind::Multiflow if stagger_us.is_none() => 55 * second,
+        ScenarioKind::Mixed => 10 * second,
+        _ if end > 15 * second => 5 * second,
+        _ => 0,
+    };
+    let steady = last_start.max(if warmup < end { warmup } else { end / 2 });
     let mut link = NetsimLink::new(sc.rtt_ms, 0x9E37_79B9_7F4A_7C15);
-    match sc.kind {
-        ScenarioKind::Single | ScenarioKind::Mixed | ScenarioKind::Multiflow => {
+    if sc.kind == ScenarioKind::Policer {
+        link.set_policer(0, sc.cap_mbps, sc.burst_kb);
+    } else {
+        if sc.kind != ScenarioKind::Shallow {
             link.load_trace(&traces_dir.join(sc.trace))?;
-            link.set_fifo(0, sc.cap_mbps, sc.max_q_ms);
         }
-        ScenarioKind::Policer => {
-            link.set_policer(0, sc.cap_mbps, sc.burst_kb);
-        }
-        ScenarioKind::Shallow => {
-            link.set_fifo(0, sc.cap_mbps, sc.max_q_ms);
-        }
+        link.set_fifo(0, sc.cap_mbps, sc.max_q_ms);
     }
 
-    if sc.kind == ScenarioKind::Mixed {
-        Ok(run_mixed(&mut link, sc.dur_s, cc))
-    } else {
-        Ok(run_nflows(
-            &mut link,
-            sc.nflows,
-            sc.dur_s,
-            cc,
-            sc.kind == ScenarioKind::Multiflow,
-        ))
-    }
-}
-
-fn run_nflows(
-    link: &mut NetsimLink,
-    nflows: usize,
-    dur_s: f64,
-    cc: CongestionAlgo,
-    staggered: bool,
-) -> BenchResult {
-    let cfg = EngineConfig::WAN_BENCH_DEFAULT;
-    let tpm = u64::from(cfg.tick_scale);
-    let tps = 1000 * tpm;
-    let nf = nflows.min(32);
-
-    let mut ep = Endpoint::new(cfg, 128, 0);
-    let mut wheel = Wheel::new();
-
-    let mut started = vec![false; nf];
-    let mut rx_all = vec![0u64; nf];
-    let mut rx_ss = vec![0u64; nf];
-    let starts: Vec<u64> = (0..nf)
-        .map(|i| {
-            if staggered {
-                let div = if nf >= 4 { nf / 4 } else { 1 };
-                ((i / div) as u64) * 15_000 * tpm
-            } else {
-                0
-            }
-        })
-        .collect();
-
-    let sbuf = vec![0x5Au8; 4096];
-    let mut rbuf = vec![0u8; 16_384];
-    let dur_ticks = (dur_s * (tps as f64)) as u64;
-    let mut m_after = if staggered {
-        55_000 * tpm
-    } else if dur_ticks > 15_000 * tpm {
-        5_000 * tpm
-    } else {
-        0
-    };
-    if m_after >= dur_ticks {
-        m_after = dur_ticks / 2;
-    }
-
-    let mut qs = Vec::with_capacity((dur_s * 100.0 + 32.0) as usize);
-
-    for t in 0..dur_ticks {
-        for i in 0..nf {
-            if !started[i] && t >= starts[i] {
-                let sfd = (100 + i * 2) as u32;
-                let rfd = (101 + i * 2) as u32;
-                let _ = ep.alloc_stream(sfd, rfd, cc, t);
-                let _ = ep.alloc_stream(rfd, sfd, CongestionAlgo::Aimd, t);
-                let _ = ep.connect(sfd, 0, &[], t, &mut |p: &[u8]| {
-                    wheel.send(link, 0, i, t, tpm, p);
-                    true
-                });
-                started[i] = true;
-            }
-        }
-        // Pump wheel bucket at slot t.
-        let slot = (t as usize) & WHEEL_MASK;
-        let ready = std::mem::take(&mut wheel.buckets[slot]);
-        for pkt in ready {
-            let _ = ep.on_datagram(&pkt, t, &mut |p: &[u8]| {
-                if let Some((dir, fid)) = Wheel::route_pkt(p, 0) {
-                    wheel.send(link, dir, fid, t, tpm, p);
-                }
-                true
-            });
-        }
-        ep.poll_timers(t, &mut |p: &[u8]| {
-            if let Some((dir, fid)) = Wheel::route_pkt(p, 0) {
-                wheel.send(link, dir, fid, t, tpm, p);
+    let mut ep = Endpoint::new(cfg, starts.len() * 2, 0);
+    let mut flows: Vec<Flow> = (0..starts.len()).map(|_| Flow::default()).collect();
+    let mut events = Events::default();
+    let mut ready = Vec::new();
+    let mut launches = starts.into_iter().peekable();
+    let mut sample = steady;
+    let mut queues = Vec::new();
+    let mut now = 0;
+    let mut buffer = [0u8; 16_384];
+    while now < end {
+        let now_ms = now as f64 / tpm as f64;
+        events.drain(now, &mut ready);
+        let mut transmit = |packet: &[u8]| {
+            let Some(header) = SscpHeader::decode_unchecked(packet) else {
+                return false;
+            };
+            let dir = usize::from(header.fd & 1 == 0);
+            let flow = ((header.fd - FIRST_FD) / 2) as usize;
+            if let Some(ms) = link.transmit_flow(dir, flow, now_ms, (packet.len() + 42) as f64) {
+                let delivery = (ms * tpm as f64).round() as u64;
+                events.schedule(delivery.max(now + 1), packet);
             }
             true
-        });
-
-        for i in 0..nf {
-            if !started[i] {
+        };
+        while let Some((_, i)) = launches.next_if(|(t, _)| *t == now) {
+            flows[i].start = now;
+            let fd = FIRST_FD + 2 * i as u32;
+            ep.alloc_stream(fd, fd + 1, ccs[i % ccs.len()], now)
+                .and_then(|()| ep.alloc_stream(fd + 1, fd, CongestionAlgo::Aimd, now))
+                .and_then(|()| ep.connect(fd, 0, &[], now, &mut transmit))
+                .map_err(|e| format!("flow {i} setup failed: {e:?}"))?;
+        }
+        for packet in ready.drain(..) {
+            match ep.on_datagram(&packet, now, &mut transmit) {
+                Ok(()) | Err(ProtoError::UnknownStream) => {}
+                Err(e) => return Err(format!("delivery failed at {now}: {e:?}")),
+            }
+        }
+        ep.poll_timers(now, &mut transmit);
+        for (i, flow) in flows.iter_mut().enumerate() {
+            let fd = FIRST_FD + 2 * i as u32;
+            let Some(sender) = ep.stream(fd) else {
+                continue;
+            };
+            if sender.state != StreamState::Established {
                 continue;
             }
-            let sfd = (100 + i * 2) as u32;
-            let rfd = (101 + i * 2) as u32;
-            if ep.state(sfd) == StreamState::Established {
-                for _ in 0..16 {
-                    let backlog = ep
-                        .stream(sfd)
-                        .map_or(u32::MAX, |s| s.snd_seq_q.wrapping_sub(s.snd_nxt));
-                    if backlog >= 6 * 1024 * 1024 {
-                        break;
-                    }
-                    if ep
-                        .send(sfd, &sbuf, t, &mut |p: &[u8]| {
-                            wheel.send(link, 0, i, t, tpm, p);
-                            true
-                        })
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
+            let short = i >= sc.nflows;
+            let mut backlog = sender.snd_seq_q.wrapping_sub(sender.snd_nxt);
+            while backlog < 64 * 1024 && (!short || flow.sent < SHORT_BYTES) {
+                let n = ep
+                    .send(fd, &[0x5a; 4096], now, &mut transmit)
+                    .map_err(|e| format!("flow {i} send failed: {e:?}"))?;
+                backlog += n as u32;
+                flow.sent += n as u64;
             }
-            if ep.state(rfd) == StreamState::Established {
-                for _ in 0..16 {
-                    match ep.recv(rfd, &mut rbuf, t, &mut |p: &[u8]| {
-                        wheel.send(link, 1, i, t, tpm, p);
-                        true
-                    }) {
-                        Ok(n) if n > 0 => {
-                            rx_all[i] += n as u64;
-                            if t >= m_after {
-                                rx_ss[i] += n as u64;
-                            }
-                        }
-                        _ => break,
-                    }
-                }
-            }
-        }
-
-        if (t % (10 * tpm)) == 0 && t >= m_after {
-            let now_ms = (t as f64) / (tpm as f64);
-            qs.push(link.queue_delay_ms(0, now_ms));
-        }
-    }
-
-    qs.sort_by(f64::total_cmp);
-    let q50 = if qs.is_empty() { 0.0 } else { qs[qs.len() / 2] };
-    let q95 = if qs.is_empty() {
-        0.0
-    } else {
-        qs[(qs.len() as f64 * 0.95) as usize]
-    };
-
-    let ss_s = ((dur_ticks - m_after) as f64) / (tps as f64);
-    let mut tot_all = 0u64;
-    let mut tot_ss = 0u64;
-    let mut sum_r = 0.0f64;
-    let mut sum_r2 = 0.0f64;
-    let mut min_r = 1e9f64;
-    for i in 0..nf {
-        tot_all += rx_all[i];
-        tot_ss += rx_ss[i];
-        let r = (rx_ss[i] as f64) * 8.0 / (ss_s * 1e6);
-        sum_r += r;
-        sum_r2 += r * r;
-        min_r = min_r.min(r);
-    }
-    let mbps = (tot_ss as f64) * 8.0 / (ss_s * 1e6);
-    let wire = if tot_all > 0 {
-        (link.tx_bytes(0) as f64) / (tot_all as f64)
-    } else {
-        0.0
-    };
-    let jain = if nf > 1 && sum_r2 > 1e-12 {
-        (sum_r * sum_r) / ((nf as f64) * sum_r2)
-    } else {
-        1.0
-    };
-
-    BenchResult {
-        goodput_mbps: Some((mbps * 100.0).round() / 100.0),
-        q50_ms: Some((q50 * 100.0).round() / 100.0),
-        q95_ms: (q95 * 100.0).round() / 100.0,
-        wire_amp: Some((wire * 1000.0).round() / 1000.0),
-        jain: Some((jain * 10_000.0).round() / 10_000.0),
-        min_flow_mbps: Some(((if nf > 1 { min_r } else { mbps }) * 100.0).round() / 100.0),
-        qdrops: Some(link.q_drops(0)),
-        ..BenchResult::default()
-    }
-}
-
-fn run_mixed(link: &mut NetsimLink, dur_s: f64, cc: CongestionAlgo) -> BenchResult {
-    const NL: usize = 8;
-    const NS: usize = 50;
-    const SHORT_BYTES: usize = 256 * 1024;
-    let cfg = EngineConfig::WAN_BENCH_DEFAULT;
-    let tpm = u64::from(cfg.tick_scale);
-    let tps = 1000 * tpm;
-
-    let mut ep = Endpoint::new(cfg, 160, 0);
-    let mut wheel = Wheel::new();
-
-    for i in 0..NL {
-        let sfd = (100 + i * 2) as u32;
-        let rfd = (101 + i * 2) as u32;
-        let _ = ep.alloc_stream(sfd, rfd, cc, 0);
-        let _ = ep.alloc_stream(rfd, sfd, CongestionAlgo::Aimd, 0);
-        let _ = ep.connect(sfd, 0, &[], 0, &mut |p: &[u8]| {
-            wheel.send(link, 0, i, 0, tpm, p);
-            true
-        });
-    }
-
-    let mut l_rx_ss = [0u64; NL];
-    let s_start: Vec<u64> = (0..NS)
-        .map(|j| (10_000 + (j as u64) * 2_000) * tpm)
-        .collect();
-    let mut s_sent = [0usize; NS];
-    let mut s_recv = [0usize; NS];
-    let mut s_done_ms = [0.0f64; NS];
-    let mut s_active = [false; NS];
-    let mut s_done = [false; NS];
-
-    let sbuf = vec![0x5Au8; 4096];
-    let mut rbuf = vec![0u8; 16_384];
-    let dur_ticks = (dur_s * (tps as f64)) as u64;
-    let m_after = 10_000 * tpm;
-    let mut qs = Vec::with_capacity((dur_s * 100.0 + 32.0) as usize);
-
-    for t in 0..dur_ticks {
-        for j in 0..NS {
-            if !s_active[j] && !s_done[j] && t >= s_start[j] {
-                let sfd = (300 + j * 2) as u32;
-                let rfd = (301 + j * 2) as u32;
-                let _ = ep.alloc_stream(sfd, rfd, cc, t);
-                let _ = ep.alloc_stream(rfd, sfd, CongestionAlgo::Aimd, t);
-                let _ = ep.connect(sfd, 0, &[], t, &mut |p: &[u8]| {
-                    wheel.send(link, 0, NL + j, t, tpm, p);
-                    true
-                });
-                s_active[j] = true;
-            }
-        }
-
-        let slot = (t as usize) & WHEEL_MASK;
-        let ready = std::mem::take(&mut wheel.buckets[slot]);
-        for pkt in ready {
-            let _ = ep.on_datagram(&pkt, t, &mut |p: &[u8]| {
-                if let Some((dir, fid)) = Wheel::route_pkt(p, NL) {
-                    wheel.send(link, dir, fid, t, tpm, p);
-                }
-                true
-            });
-        }
-        ep.poll_timers(t, &mut |p: &[u8]| {
-            if let Some((dir, fid)) = Wheel::route_pkt(p, NL) {
-                wheel.send(link, dir, fid, t, tpm, p);
-            }
-            true
-        });
-
-        for (i, rx_slot) in l_rx_ss.iter_mut().enumerate() {
-            let sfd = (100 + i * 2) as u32;
-            let rfd = (101 + i * 2) as u32;
-            if ep.state(sfd) == StreamState::Established {
-                for _ in 0..16 {
-                    let backlog = ep
-                        .stream(sfd)
-                        .map_or(u32::MAX, |s| s.snd_seq_q.wrapping_sub(s.snd_nxt));
-                    if backlog >= 6 * 1024 * 1024 {
-                        break;
-                    }
-                    if ep
-                        .send(sfd, &sbuf, t, &mut |p: &[u8]| {
-                            wheel.send(link, 0, i, t, tpm, p);
-                            true
-                        })
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-            }
-            if ep.state(rfd) == StreamState::Established {
-                for _ in 0..16 {
-                    match ep.recv(rfd, &mut rbuf, t, &mut |p: &[u8]| {
-                        wheel.send(link, 1, i, t, tpm, p);
-                        true
-                    }) {
-                        Ok(n) if n > 0 => {
-                            if t >= m_after {
-                                *rx_slot += n as u64;
-                            }
-                        }
-                        _ => break,
-                    }
-                }
-            }
-        }
-
-        for j in 0..NS {
-            if !s_active[j] || s_done[j] {
+            if ep.stream(fd + 1).is_none_or(|s| s.rcv.deliv_is_empty()) {
                 continue;
             }
-            let sfd = (300 + j * 2) as u32;
-            let rfd = (301 + j * 2) as u32;
-            if ep.state(sfd) == StreamState::Established && s_sent[j] < SHORT_BYTES {
-                for _ in 0..16 {
-                    if s_sent[j] >= SHORT_BYTES {
-                        break;
-                    }
-                    let ch = (SHORT_BYTES - s_sent[j]).min(sbuf.len());
-                    if ep
-                        .send(sfd, &sbuf[..ch], t, &mut |p: &[u8]| {
-                            wheel.send(link, 0, NL + j, t, tpm, p);
-                            true
-                        })
-                        .is_err()
-                    {
-                        break;
-                    }
-                    s_sent[j] += ch;
+            loop {
+                let n = ep
+                    .recv(fd + 1, &mut buffer, now, &mut transmit)
+                    .map_err(|e| format!("flow {i} receive failed: {e:?}"))?;
+                flow.received += n as u64;
+                if now >= steady {
+                    flow.steady += n as u64;
+                }
+                if n < buffer.len() {
+                    break;
                 }
             }
-            if ep.state(rfd) == StreamState::Established {
-                for _ in 0..16 {
-                    match ep.recv(rfd, &mut rbuf, t, &mut |p: &[u8]| {
-                        wheel.send(link, 1, NL + j, t, tpm, p);
-                        true
-                    }) {
-                        Ok(n) if n > 0 => s_recv[j] += n,
-                        _ => break,
-                    }
-                }
-                if s_recv[j] >= SHORT_BYTES {
-                    s_done[j] = true;
-                    s_active[j] = false;
-                    s_done_ms[j] = ((t - s_start[j]) as f64) / (tpm as f64);
-                    ep.free_stream(sfd);
-                    ep.free_stream(rfd);
-                }
+            if short && flow.received == SHORT_BYTES {
+                flow.completed_ms = Some((now - flow.start) as f64 / tpm as f64);
+                ep.free_stream(fd);
+                ep.free_stream(fd + 1);
             }
         }
-
-        if (t % (10 * tpm)) == 0 && t >= m_after {
-            let now_ms = (t as f64) / (tpm as f64);
-            qs.push(link.queue_delay_ms(0, now_ms));
+        if now == sample {
+            queues.push(link.queue_delay_ms(0, now_ms));
+            sample += 10 * tpm;
         }
+        let start = launches.peek().map_or(end, |(t, _)| *t);
+        let next = events.next(&ep, end.min(sample).min(start));
+        if next <= now {
+            return Err(format!("timer stalled at tick {now}"));
+        }
+        now = next;
     }
 
-    qs.sort_by(f64::total_cmp);
-    let q95 = if qs.is_empty() {
-        0.0
-    } else {
-        qs[(qs.len() as f64 * 0.95) as usize]
-    };
-
-    let ss_s = ((dur_ticks - m_after) as f64) / (tps as f64);
-    let mut s1 = 0.0f64;
-    let mut s2 = 0.0f64;
-    for &b in &l_rx_ss {
-        let r = (b as f64) * 8.0 / (ss_s * 1e6);
-        s1 += r;
-        s2 += r * r;
-    }
-    let jain = if s2 > 1e-12 {
-        (s1 * s1) / ((NL as f64) * s2)
-    } else {
-        0.0
-    };
-
-    let mut fcts: Vec<f64> = (0..NS)
-        .filter(|&j| s_done[j])
-        .map(|j| s_done_ms[j])
+    queues.sort_by(f64::total_cmp);
+    let (long, short) = flows.split_at(sc.nflows);
+    let seconds = (end - steady) as f64 / second as f64;
+    let rates: Vec<_> = long
+        .iter()
+        .map(|f| f.steady as f64 * 8.0 / (seconds * 1e6))
         .collect();
-    fcts.sort_by(f64::total_cmp);
-    let p50 = if fcts.is_empty() {
-        99_999.0
+    let sum = rates.iter().sum::<f64>();
+    let squares = rates.iter().map(|x| x * x).sum::<f64>();
+    let min = rates.iter().copied().fold(f64::INFINITY, f64::min);
+    let jain = if squares > 0.0 {
+        sum * sum / (rates.len() as f64 * squares)
     } else {
-        fcts[fcts.len() / 2]
+        0.0
     };
-    let p95 = if fcts.is_empty() {
-        99_999.0
-    } else {
-        fcts[(fcts.len() as f64 * 0.95) as usize]
-    };
-
-    BenchResult {
-        long_mbps: Some((s1 * 100.0).round() / 100.0),
-        long_jain: Some((jain * 10_000.0).round() / 10_000.0),
-        short_comp: Some(format!("{}/{NS}", fcts.len())),
-        fct_p50_ms: Some(p50.round()),
-        fct_p95_ms: Some(p95.round()),
-        q95_ms: (q95 * 100.0).round() / 100.0,
+    let mut result = BenchResult {
+        min_flow_mbps: Some((min * 100.0).round() / 100.0),
+        flow_mbps: rates,
+        q95_ms: (queues[queues.len() * 95 / 100] * 100.0).round() / 100.0,
         ..BenchResult::default()
+    };
+    let jain = Some((jain * 10_000.0).round() / 10_000.0);
+    let goodput = Some((sum * 100.0).round() / 100.0);
+    if mixed {
+        let mut fcts: Vec<_> = short.iter().filter_map(|f| f.completed_ms).collect();
+        fcts.sort_by(f64::total_cmp);
+        result.long_mbps = goodput;
+        result.long_jain = jain;
+        result.short_comp = Some(format!("{}/{short_count}", fcts.len()));
+        result.fct_p50_ms = fcts.get(fcts.len() / 2).map(|v| v.round());
+        result.fct_p95_ms = fcts.get(fcts.len() * 95 / 100).map(|v| v.round());
+    } else {
+        let received = long.iter().map(|f| f.received).sum::<u64>();
+        let amp = if received > 0 {
+            link.tx_bytes(0) as f64 / received as f64
+        } else {
+            0.0
+        };
+        result.goodput_mbps = goodput;
+        result.jain = jain;
+        result.q50_ms = Some((queues[queues.len() / 2] * 100.0).round() / 100.0);
+        result.qdrops = Some(link.q_drops(0));
+        result.wire_amp = Some((amp * 1000.0).round() / 1000.0);
     }
+    Ok(result)
 }
 
 /// JSON suite payload format compatible with C `run_wan_baseline.py`.
@@ -931,7 +578,7 @@ pub struct SuitePayload {
     pub results: BTreeMap<String, BTreeMap<String, BenchResult>>,
 }
 
-/// Runs the full 29-case real-WAN benchmark suite in parallel using `std::thread::scope`.
+#[doc = "Runs the WAN catalog in parallel."]
 pub fn run_suite(
     traces_dir: &Path,
     out_dir: &Path,
@@ -939,6 +586,9 @@ pub fn run_suite(
     jobs: usize,
 ) -> Result<SuitePayload, String> {
     type WorkerOut = Result<Vec<(&'static str, &'static str, BenchResult)>, String>;
+    if ccs.is_empty() {
+        return Err("select at least one congestion algorithm".into());
+    }
     fs::create_dir_all(out_dir)
         .map_err(|e| format!("failed to create {}: {e}", out_dir.display()))?;
 
@@ -1010,4 +660,56 @@ pub fn run_suite(
     fs::write(out_dir.join("results.json"), json)
         .map_err(|e| format!("write results.json failed: {e}"))?;
     Ok(payload)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    fn shallow() -> ScenarioSpec {
+        *SCENARIOS
+            .iter()
+            .find(|sc| sc.kind == ScenarioKind::Shallow)
+            .unwrap()
+    }
+
+    #[test]
+    fn wan_catalog_uses_microseconds() {
+        assert_eq!(EngineConfig::WAN_BENCH_DEFAULT.tick_scale, 1000);
+        assert_eq!(SCENARIOS.len(), 34);
+        assert_eq!(
+            SCENARIOS.iter().filter(|s| s.id.starts_with("R7")).count(),
+            5
+        );
+    }
+
+    #[test]
+    fn absolute_deadlines_preserve_long_propagation_delay() {
+        let sc = ScenarioSpec {
+            dur_s: 0.25,
+            ..shallow()
+        };
+        let metrics = run_scenario(&sc, Path::new("."), CongestionAlgo::Prob).unwrap();
+        assert_eq!(metrics.goodput_mbps, Some(0.0));
+        assert_eq!(metrics.jain, Some(0.0));
+    }
+
+    #[test]
+    fn all_256_flows_deliver_and_invalid_counts_fail() {
+        let mut sc = ScenarioSpec {
+            nflows: 256,
+            dur_s: 0.45,
+            cap_mbps: 10000.0,
+            max_q_ms: 100.0,
+            ..shallow()
+        };
+        let metrics = run_scenario(&sc, Path::new("."), CongestionAlgo::Prob).unwrap();
+        assert_eq!(metrics.flow_mbps.len(), 256);
+        assert!(metrics.flow_mbps.iter().all(|r| *r > 0.0));
+        for invalid in [0, 257] {
+            sc.nflows = invalid;
+            assert!(run_scenario(&sc, Path::new("."), CongestionAlgo::Prob).is_err());
+        }
+    }
 }

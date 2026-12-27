@@ -1,5 +1,4 @@
-//! CLI runner for Windlord 29-case WAN benchmark, SIMD microbenchmarks, and 1 GiB integrity torture.
-
+#![doc = "CLI for the Windlord WAN benchmark, SIMD microbenchmarks and integrity tests."]
 #![forbid(unsafe_code)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 

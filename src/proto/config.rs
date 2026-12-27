@@ -50,20 +50,12 @@ impl EngineConfig {
         rng_seed: 0x9E37_79B9,
     };
 
-    /// Default configuration matching C `wan_bench` (`100 µs` ticks, `MTU = 1280`, `64 MiB` cwnd cap).
+    #[doc = "WAN benchmark transport settings."]
     pub const WAN_BENCH_DEFAULT: Self = Self {
-        tick_scale: 10,
-        mtu: 1280,
-        cwnd_win_max: 67_108_864,
-        recv_limit: 134_217_728,
-        send_win_init: 134_217_728,
-        recv_win_init: 134_217_728,
-        send_mem_max: 1 << 30,
-        recv_mem_max: 1 << 30,
-        retrans_count_max: 15,
-        ctrl_retrans_count_max: 5,
-        cookie_key: 0xA5A5_5A5A,
-        rng_seed: 0x9E37_79B9,
+        tick_scale: ProbParams::WAN_BENCH_DEFAULT.tick_scale,
+        mtu: ProbParams::WAN_BENCH_DEFAULT.mss as usize + SSCP_HDR_LEN,
+        cwnd_win_max: ProbParams::WAN_BENCH_DEFAULT.cwnd_max,
+        ..Self::UDP_DEFAULT
     };
 
     /// Compact `#![no_std]` MCU configuration (`MTU = 1280`, `16 KiB`-class buffers).

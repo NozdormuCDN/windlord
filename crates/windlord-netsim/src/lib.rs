@@ -1,5 +1,4 @@
-//! Deterministic WAN link emulator, 29-case real-trace benchmark runner, and SIMD microbench.
-
+#![doc = "Deterministic WAN link emulator, trace runner and microbenchmarks."]
 #![forbid(unsafe_code)]
 #![allow(
     clippy::cast_possible_truncation,
@@ -10,6 +9,7 @@
     clippy::must_use_candidate
 )]
 
+mod events;
 pub mod microbench;
 pub mod netsim;
 pub mod runner;

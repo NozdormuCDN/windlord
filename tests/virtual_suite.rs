@@ -7,6 +7,11 @@ use windlord::proto::{
     SscpSackBlock, StaticSlab, Stream, StreamState,
 };
 
+const VIRTUAL_CONFIG: EngineConfig = EngineConfig {
+    tick_scale: 10,
+    ..EngineConfig::WAN_BENCH_DEFAULT
+};
+
 type TxHook = Box<dyn FnMut(bool, &[u8], u64) -> Option<Vec<(u64, Vec<u8>)>>>;
 
 struct VNet {
@@ -224,7 +229,7 @@ fn wire_header_and_sack_roundtrip_golden() {
 #[test]
 fn handshake_ack_loss_1_and_2() {
     for drops in [1u32, 2u32] {
-        let cfg = EngineConfig::WAN_BENCH_DEFAULT;
+        let cfg = VIRTUAL_CONFIG;
         let mut ep = Endpoint::new(cfg, 4, 1);
         ep.alloc_stream(1, 2, CongestionAlgo::Aimd, 1)
             .unwrap_or_else(|_| panic!("alloc"));
@@ -264,7 +269,7 @@ fn handshake_ack_loss_1_and_2() {
 
 #[test]
 fn handshake_rescue_with_data() {
-    let cfg = EngineConfig::WAN_BENCH_DEFAULT;
+    let cfg = VIRTUAL_CONFIG;
     let mut ep = Endpoint::new(cfg, 4, 1);
     ep.alloc_stream(1, 2, CongestionAlgo::Aimd, 1)
         .unwrap_or_else(|_| panic!("alloc"));
@@ -319,7 +324,7 @@ fn handshake_rescue_with_data() {
 
 #[test]
 fn handshake_0rtt_cookie_early_data_and_wrong_cookie_fallback() {
-    let cfg = EngineConfig::WAN_BENCH_DEFAULT;
+    let cfg = VIRTUAL_CONFIG;
     let peer = 0x1020_3040u32;
     let run = |cookie: u32, early: &[u8]| -> (u32, u64) {
         let mut ep = Endpoint::new(cfg, 4, 1);
@@ -384,7 +389,7 @@ fn handshake_0rtt_cookie_early_data_and_wrong_cookie_fallback() {
 
 #[test]
 fn recovery_burst6_drops() {
-    let cfg = EngineConfig::WAN_BENCH_DEFAULT;
+    let cfg = VIRTUAL_CONFIG;
     let data = pattern_bytes(200_000);
     let mut tx_pkts = 0u32;
     let mut dropped = Vec::<u32>::new();
@@ -412,7 +417,7 @@ fn recovery_burst6_drops() {
 
 #[test]
 fn recovery_rexmit_drop_via_rto() {
-    let cfg = EngineConfig::WAN_BENCH_DEFAULT;
+    let cfg = VIRTUAL_CONFIG;
     let data = pattern_bytes(120_000);
     let mut tx_pkts = 0u32;
     let mut target_seq = None;
@@ -443,7 +448,7 @@ fn recovery_rexmit_drop_via_rto() {
 
 #[test]
 fn recovery_multi_hole_sack() {
-    let cfg = EngineConfig::WAN_BENCH_DEFAULT;
+    let cfg = VIRTUAL_CONFIG;
     let data = pattern_bytes(400_000);
     let targets = [20u32, 35, 55, 80, 110, 145, 180, 215];
     let mut tx_pkts = 0u32;
@@ -472,7 +477,7 @@ fn recovery_multi_hole_sack() {
 
 #[test]
 fn recovery_tlp_tail_loss() {
-    let cfg = EngineConfig::WAN_BENCH_DEFAULT;
+    let cfg = VIRTUAL_CONFIG;
     let data = pattern_bytes(4 * cfg.mss());
     let mut tx_pkts = 0u32;
     let mut dropped = false;
@@ -497,7 +502,7 @@ fn recovery_tlp_tail_loss() {
 
 #[test]
 fn recovery_reordering_no_spurious_rtx() {
-    let cfg = EngineConfig::WAN_BENCH_DEFAULT;
+    let cfg = VIRTUAL_CONFIG;
     let data = pattern_bytes(100_000);
     let mut tx_pkts = 0u32;
     let mut delayed = false;
@@ -523,7 +528,7 @@ fn recovery_reordering_no_spurious_rtx() {
 
 #[test]
 fn zero_window_persist_and_resume() {
-    let mut cfg = EngineConfig::WAN_BENCH_DEFAULT;
+    let mut cfg = VIRTUAL_CONFIG;
     cfg.recv_limit = 8192;
     cfg.recv_win_init = cfg.recv_limit;
     cfg.send_mem_max = 32_768;
@@ -593,7 +598,7 @@ fn zero_window_persist_and_resume() {
 
 #[test]
 fn close_fin_bidirectional_and_slow_reader() {
-    let cfg = EngineConfig::WAN_BENCH_DEFAULT;
+    let cfg = VIRTUAL_CONFIG;
     let data = pattern_bytes(65_536);
     let mut ep = Endpoint::new(cfg, 4, 1);
     ep.alloc_stream(1, 2, CongestionAlgo::Aimd, 1)
