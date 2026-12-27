@@ -71,7 +71,7 @@
 flowchart TB
     subgraph L3["应用运行时 · 仿真验证 · 自动化门禁"]
         Tokio["windlord-tokio<br/>AsyncRead/AsyncWrite · windlord-udp"]
-        Netsim["windlord-netsim<br/>29-Case WAN Emulator · SIMD Bench · 1 GiB Torture"]
+        Netsim["windlord-netsim<br/>WAN Event Simulator · SIMD Bench · 1 GiB Torture"]
         Xtask["xtask<br/>fmt · clippy · simd-matrix · check-nostd · check-ebpf"]
     end
 
@@ -101,7 +101,7 @@ flowchart TB
 
 ## 📊 实测基准与质量门禁
 
-完整测试方法、全部 29 条真实 WAN 轨迹数据及根因修复记录见 [docs/BENCHMARK_REPORT.zh-CN.md](docs/BENCHMARK_REPORT.zh-CN.md)。
+[WAN benchmark and replay guide](docs/WAN-261227.md) · [Historical benchmark report](docs/BENCHMARK_REPORT.zh-CN.md)
 
 ### 1. 工程与正确性门禁
 
@@ -127,7 +127,7 @@ flowchart TB
 
 > 说明：极小切片算子 `demux32`（Scalar `1.11 ns/op` vs AVX2 `3.70 ns/op`）与 `prob_batch(64)`（Scalar `18.08 ns/op` vs AVX2 `24.26 ns/op`）受间接分派或编译器自动向量化影响，因此热路径不会盲目强制宽向量化。
 
-### 3. 29 例真实 WAN 数据集代表场景对比（Rust `PROB` vs `CUBIC` vs `AIMD`）
+### 3. Historical WAN results (`PROB`, `CUBIC`, `AIMD`)
 
 运行参数：`MTU = 1280`、`SSCP_TICK_SCALE = 10`（`100 µs/tick`）、`CWND_WIN_MAX = 64 MiB`（节选 10 条代表轨迹）：
 
@@ -170,7 +170,7 @@ flowchart TB
 | **`src/proto/`** (`feature = "proto"`) | ✅（`alloc`/`std` 可选） | `#[forbid(unsafe_code)]` | Sans-IO 线缆兼容 `SSCP` 协议栈（`30B` 头、`2048-bit` SACK、`SendWindowSoA`、`RecvAssembler`、4 级 64 叉 FIFO 时间轮、`StaticSlab` / `ArenaPool`） |
 | **`src/quinn.rs`** (`feature = "quinn"`) | `std` | `#[forbid(unsafe_code)]` | 零业务耦合 `quinn-proto 0.11` `Controller` / `ControllerFactory` 适配器、`H3TransportOptions` 与无锁遥测 |
 | **`src/tokio.rs`** (`feature = "tokio"`) | `std` | `#[forbid(unsafe_code)]` | Tokio 异步 UDP 运行时（`AsyncRead + AsyncWrite`）、弱网损伤代理与 C 兼容 `windlord-udp` CLI |
-| **`crates/windlord-netsim`** | `std` | `#![forbid(unsafe_code)]` | 1:1 `netsim.h` WAN 仿真器、29 例真实轨迹基准运行器、SIMD 微基准与 `1 GiB` 完整性压测 |
+| **`crates/windlord-netsim`** | `std` | `#![forbid(unsafe_code)]` | [WAN simulation and replay](docs/WAN-261227.md), SIMD benchmarks and `1 GiB` integrity checks |
 | **`crates/xtask`** | `std` | `#![forbid(unsafe_code)]` | 自动化 CI 门禁：`fmt`、`simd-matrix`、`check-nostd`、`check-ebpf`、`bench-wan`、`ci` |
 | **`ebpf/`** | Linux CO-RE BTF | Verifier-ready | `bpf_tcp_sscp_prob.bpf.c`（`struct_ops` `tcp_congestion_ops`，精确 `104B` `icsk_ca_priv` 布局） |
 
@@ -233,7 +233,7 @@ cargo xtask check-ebpf      # Linux CO-RE BTF struct_ops 编译验证
 # 性能与稳定性压测
 cargo run --release -p windlord-netsim --bin windlord-bench -- simd-bench
 cargo run --release -p windlord-netsim --bin windlord-bench -- torture-1gib
-cargo xtask bench-wan       # 对齐 ../SSCP/test/wan_baseline/traces 运行 29 例真实 WAN 基准
+cargo xtask bench-wan
 ```
 
 ---
