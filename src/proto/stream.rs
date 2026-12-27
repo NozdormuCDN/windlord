@@ -1029,7 +1029,6 @@ impl Stream {
 
     fn update_rtt(&mut self, cfg: &EngineConfig, now: u64) {
         let sample = self.rtt_sample;
-        self.cc.on_rtt(cfg.prob_params(), self.snap(now));
         if self.srtt == 0 {
             self.srtt = sample;
             self.rttvar = (sample >> 1).max(1);
@@ -1047,6 +1046,7 @@ impl Stream {
                 .max(0);
             self.rtt_jitter = jit as u32;
         }
+        self.cc.on_rtt(cfg.prob_params(), self.snap(now));
         let rto = self.srtt.saturating_add(self.rttvar << 2);
         self.rto = rto.clamp(cfg.rto_min(), cfg.rto_max());
     }
