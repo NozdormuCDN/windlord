@@ -586,6 +586,7 @@ name = "windlord-quinn"
 version = "0.1.0"
 dependencies = [
  "quinn-proto",
+ "serde",
  "windlord-prob",
 ]
 

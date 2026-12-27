@@ -8,6 +8,7 @@ repository.workspace = true
 [dependencies]
 windlord-prob = { workspace = true }
 quinn-proto = { workspace = true }
+serde = { workspace = true }
 
 [lints]
 workspace = true

@@ -855,6 +855,22 @@ impl ProbControlCore {
         snap: RttSnapshot,
         acked: u32,
     ) {
+        Self::on_ack_gated(e, pacer, params, snap, acked, false);
+    }
+
+    /// Processes `acked` newly acknowledged bytes with explicit `app_limited` growth gating.
+    ///
+    /// When `app_limited` is `true`, loss accounting, `eval`, phase hysteresis, and `Dec`
+    /// shrinkage still execute while `Inc` window growth is suppressed.
+    #[inline]
+    pub fn on_ack_gated(
+        e: &mut ProbEngine,
+        pacer: &mut BudgetPacer,
+        params: ProbParams,
+        snap: RttSnapshot,
+        acked: u32,
+        app_limited: bool,
+    ) {
         if acked == 0 {
             return;
         }
@@ -879,7 +895,7 @@ impl ProbControlCore {
                 let dec = ((num + (den >> 1)) / den) as u64;
                 w = w.saturating_sub(dec);
             }
-        } else {
+        } else if !app_limited {
             let mod_q16 = u64::from(Self::inc_mod_q16(e.cong_q));
             if e.is_slow_start() {
                 let inc = (mod_q16 * u64::from(acked) + 32768) >> 16;
@@ -903,6 +919,14 @@ impl ProbControlCore {
     #[inline]
     pub const fn on_timeout(e: &mut ProbEngine) {
         e.p_q16 = ((e.p_q16 as u32 * 7 + 65535) >> 3) as u16;
+    }
+
+    /// Handles QUIC persistent congestion: pushes both fast and slow loss estimates toward 1.0
+    /// so `p_eff = min(p_q16, p_ema_q16)` registers sustained blackouts without wiping `cwnd`.
+    #[inline]
+    pub const fn on_persistent_congestion(e: &mut ProbEngine) {
+        e.p_q16 = ((e.p_q16 as u32 * 7 + 65535) >> 3) as u16;
+        e.p_ema_q16 = ((e.p_ema_q16 as u32 * 7 + 65535) >> 3) as u16;
     }
 
     /// Computes predicted pacing work (`Q32.32`) for a segment about to enter flight.
