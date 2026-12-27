@@ -20,7 +20,7 @@
   <img alt="AVX2 cksum 46.28 GB/s" src="https://img.shields.io/badge/AVX2%20cksum-46.28%20GB%2Fs-0969da?style=for-the-badge" />
   <img alt="no_std MCU CO-RE eBPF" src="https://img.shields.io/badge/Target-no__std%20%C2%B7%20MCU%20%C2%B7%20CO--RE%20eBPF-blueviolet?style=for-the-badge" />
   <img alt="Safety forbid unsafe_code" src="https://img.shields.io/badge/Safety-%23!%5Bforbid(unsafe__code)%5D-success?style=for-the-badge" />
-  <img alt="License MIT" src="https://img.shields.io/badge/License-MIT-lightgrey?style=for-the-badge" />
+  <img alt="License MITNC-1.0" src="https://img.shields.io/badge/License-MITNC--1.0-lightgrey?style=for-the-badge" />
 </p>
 
 <p>
@@ -250,4 +250,4 @@ cargo xtask bench-wan       # 对齐 ../SSCP/test/wan_baseline/traces 运行 29 
 
 ## 📄 License
 
-[MIT](LICENSE) © 2026 Windlord / NozdormuCDN Contributors
+[MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) © 2026 NozdormuCDN Contributors

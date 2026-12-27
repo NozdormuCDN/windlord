@@ -1,9 +1,9 @@
 [package]
 name = "windlord"
 description = "Pure fixed-point no_std zero-FPU SSCP-PROB congestion control engine, 6-ISA SIMD transport kernels, sans-IO UDP stack, and Quinn/Tokio adapters."
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
-license = "MIT"
+license-file = "LICENSE"
 repository = "https://github.com/NozdormuCDN/windlord"
 readme = "README.md"
 keywords = ["congestion-control", "quic", "networking", "no-std", "simd"]
@@ -54,9 +54,9 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
-license = "MIT"
+license-file = "LICENSE"
 repository = "https://github.com/NozdormuCDN/windlord"
 
 [workspace.dependencies]
