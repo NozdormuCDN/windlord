@@ -38,7 +38,7 @@
 
 ## ✨ 核心亮点
 
-**Windlord** 是对 **[SSCP](https://github.com/Jormungendr/SSCP)** 可靠 UDP 流协议与 **`SSCP-PROB`** 拥塞控制算法的纯 Rust 重构实现，面向 **高丢包弱网传输、嵌入式 `#![no_std]` 设备、HTTP/3 QUIC 边缘节点以及 Linux 内核态 eBPF `struct_ops`** 提供统一、可验证、零浮点的拥塞控制与高性能协议栈内核。
+**Windlord** 是对 **[SSCP](https://github.com/skaiui2/SSCP)** 可靠 UDP 流协议与 **`SSCP-PROB`** 拥塞控制算法的纯 Rust 重构实现，面向 **高丢包弱网传输、嵌入式 `#![no_std]` 设备、HTTP/3 QUIC 边缘节点以及 Linux 内核态 eBPF `struct_ops`** 提供统一、可验证、零浮点的拥塞控制与高性能协议栈内核。
 
 <table>
   <tr>
@@ -242,7 +242,7 @@ cargo xtask bench-wan
 
 - 架构设计与演进方案：[docs/ARCHITECTURE_PLAN.zh-CN.md](docs/ARCHITECTURE_PLAN.zh-CN.md)
 - 完整基准测试与互通报告：[docs/BENCHMARK_REPORT.zh-CN.md](docs/BENCHMARK_REPORT.zh-CN.md)
-- 致谢：协议规范与 `SSCP-PROB` 算法思想源自上游开源项目 [Jormungendr/SSCP](https://github.com/Jormungendr/SSCP)。
+- 致谢：协议规范与 `SSCP-PROB` 算法思想源自上游开源项目 [skaiui2/SSCP](https://github.com/skaiui2/SSCP)。
 
 > **Scope note**：Windlord 是独立开源传输引擎仓库，不包含特定业务服务集成代码。
 
