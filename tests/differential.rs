@@ -306,7 +306,15 @@ impl FloatRefProb {
             if self.cwnd < self.ssthresh {
                 w += mod_v * acked as f32;
             } else {
-                w += (params.mss as f32 / w.max(1.0)).sqrt() * mod_v * acked as f32;
+                let mut gain = (params.mss as f32 / w.max(1.0)).sqrt() * mod_v;
+                if srtt >= 4 * params.tick_scale
+                    && self.cong_q < 26214
+                    && self.cong_q_ema < 26214
+                    && self.p < 2621
+                {
+                    gain *= 1.5;
+                }
+                w += gain * acked as f32;
             }
         }
         self.cwnd = (w.clamp((2 * params.mss) as f32, params.cwnd_max as f32) + 0.5) as u32;
@@ -458,4 +466,123 @@ fn prob_handles_sub_50us_rtt_extreme_loss_and_u32_wraparound() {
         cc.on_timeout(params, 70_000);
         assert!(cc.cwnd() >= params.mss);
     }
+}
+
+#[test]
+fn low_latency_dc_link_anchors_beta_and_rotates_envelope_within_sub_ms() {
+    let params = ProbParams::UDP_DEFAULT;
+    let mut e = ProbEngine::new(params);
+    let mut p = BudgetPacer::new(0);
+    let rtt_base = 37u32; // 37 us 40GbE SR-IOV VF baseline RTT
+
+    // First RTT sample on a < 2 ms path immediately anchors beta_q16 away from 24 ms WAN default.
+    ProbControlCore::on_rtt(&mut e, params, 100, rtt_base, rtt_base);
+    assert!(
+        e.beta_q16 > windlord::prob::core::BETA_DEFAULT_Q16 * 10,
+        "expected sub-ms beta_q16 anchor, got {}",
+        e.beta_q16
+    );
+
+    // Build standing 550 us queueing delay for 700 us (> 2 x 250 us adaptive envelope windows):
+    // envelope must rotate out the initial 37 us sample instead of staying blind for 40 ms,
+    // driving cong_q_delay >= Q_HIGH_U16 and exiting slow start before shallow NIC rings overflow.
+    for step in 1..=14u32 {
+        let now32 = 100 + step * 60;
+        let rtt = rtt_base + 550;
+        let snap = RttSnapshot {
+            now32,
+            srtt: rtt,
+            rtt_sample: rtt,
+            rtt_base,
+            rtt_jitter: 5,
+            flight: e.cwnd,
+        };
+        ProbControlCore::on_rtt(&mut e, params, now32, rtt, rtt_base);
+        ProbControlCore::on_sample(&mut e, params, snap, snap.flight);
+        ProbControlCore::record_outcomes(&mut e, 8, 0);
+        ProbControlCore::on_ack(&mut e, &mut p, params, snap, 8 * params.mss);
+    }
+
+    assert!(
+        e.rtt_env_prev > rtt_base + 400 && e.rtt_env_curr > rtt_base + 400,
+        "adaptive min-RTT envelope did not rotate within sub-ms window: prev={} curr={}",
+        e.rtt_env_prev,
+        e.rtt_env_curr
+    );
+    assert!(
+        !e.is_slow_start() && e.is_dec(),
+        "expected sub-ms standing delay to exit slow start and enter DEC (flags={:#x} q_delay={})",
+        e.flags,
+        e.cong_q_delay
+    );
+}
+
+#[test]
+fn sub_4ms_multi_flow_symmetric_growth_converges_fairly() {
+    let params = ProbParams::UDP_DEFAULT;
+    let mut small = ProbEngine::new(params);
+    let mut large = ProbEngine::new(params);
+    let mut ps = BudgetPacer::new(0);
+    let mut pl = BudgetPacer::new(0);
+
+    // Exit slow start with a 10x initial window asymmetry (80 KB vs 800 KB).
+    small.flags &= !windlord::prob::core::FLAG_SLOW_START;
+    large.flags &= !windlord::prob::core::FLAG_SLOW_START;
+    small.cwnd = 80_000;
+    large.cwnd = 800_000;
+    small.w_slow = 80_000;
+    large.w_slow = 800_000;
+    small.flags |= windlord::prob::core::FLAG_W_INIT;
+    large.flags |= windlord::prob::core::FLAG_W_INIT;
+
+    let rtt_base = 37u32;
+    let mut now = 1_000u32;
+    let mut tot_s = 0.0f64;
+    let mut tot_l = 0.0f64;
+    for cycle in 0..40_000u32 {
+        let total = f64::from(small.cwnd) + f64::from(large.cwnd);
+        let q_us = if total > 600_000.0 {
+            ((total - 600_000.0) / 500.0) as u32
+        } else {
+            0
+        };
+        let rtt = rtt_base + q_us;
+        now = now.wrapping_add(rtt);
+
+        let ack_s = (small.cwnd / 4).max(params.mss);
+        let ack_l = (large.cwnd / 4).max(params.mss);
+        let snap_s = RttSnapshot {
+            now32: now,
+            srtt: rtt,
+            rtt_sample: rtt,
+            rtt_base,
+            rtt_jitter: 5,
+            flight: small.cwnd,
+        };
+        let snap_l = RttSnapshot {
+            now32: now,
+            srtt: rtt,
+            rtt_sample: rtt,
+            rtt_base,
+            rtt_jitter: 5,
+            flight: large.cwnd,
+        };
+
+        ProbControlCore::on_rtt(&mut small, params, now, rtt, rtt_base);
+        ProbControlCore::on_rtt(&mut large, params, now, rtt, rtt_base);
+        ProbControlCore::on_ack(&mut small, &mut ps, params, snap_s, ack_s);
+        ProbControlCore::on_ack(&mut large, &mut pl, params, snap_l, ack_l);
+        if cycle >= 30_000 {
+            tot_s += f64::from(small.cwnd);
+            tot_l += f64::from(large.cwnd);
+        }
+    }
+
+    let jain = (tot_s + tot_l).powi(2) / (2.0 * (tot_s.powi(2) + tot_l.powi(2)));
+    assert!(
+        jain >= 0.98,
+        "expected sub-4ms symmetric convergence Jain >= 0.98, got {jain:.4} (small={} large={})",
+        small.cwnd,
+        large.cwnd
+    );
 }

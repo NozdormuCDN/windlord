@@ -35,6 +35,10 @@ pub mod quinn;
 #[forbid(unsafe_code)]
 pub mod tokio;
 
+/// Embedded Linux CO-RE BTF `struct_ops` `sscp_prob` TCP congestion control C source
+/// (`ebpf/bpf_tcp_sscp_prob.bpf.c`) for downstream OS/dataplane builders.
+pub const BPF_TCP_SSCP_PROB_C: &str = include_str!("../ebpf/bpf_tcp_sscp_prob.bpf.c");
+
 pub use prob::{
     AimdEngine, BudgetPacer, CongestionAlgo, CubicEngine, GAIN_ONE_Q16, PACING_SHIFT,
     ProbControlCore, ProbEngine, ProbParams, RttSnapshot, icbrt_u128, isqrt_u64, isqrt_u128,

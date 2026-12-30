@@ -365,9 +365,10 @@ impl ProbControlCore {
         let alpha0_r0_q16 = (r0_ms_q16 * FORM_B_ALPHA0_NUM) >> FORM_B_ALPHA0_SHIFT;
         let s_star_raw = alpha0_r0_q16 + ((one_minus_pk * excess_q16) >> 16);
 
-        // Clamp S* to [0.1 ms, 2 * r0_ms].
+        // Clamp S* to [0.1 ms, max(2 * r0_ms, 0.25 ms)] so sub-125us links neither invert
+        // s_max < s_min nor crush uncorrelated NAPI/interrupt-coalescing jitter.
         let s_min_q16 = 6554u128; // round(0.1 * 65536)
-        let s_max_q16 = r0_ms_q16.saturating_mul(2);
+        let s_max_q16 = r0_ms_q16.saturating_mul(2).max(16_384);
         let s_star_q16 = s_star_raw.max(s_min_q16).min(s_max_q16).max(1);
 
         let s_old_q16 = if e.beta_q16 > 0 {
@@ -551,7 +552,8 @@ impl ProbControlCore {
         }
     }
 
-    /// Updates the dual-window min-RTT envelope matching C `sscp_prob_on_rtt`.
+    /// Updates the dual-window min-RTT envelope matching C `sscp_prob_on_rtt`, with adaptive
+    /// sub-10ms window scaling and first-RTT `< 2 ms` span anchoring for low-latency links.
     #[inline]
     pub const fn on_rtt(
         e: &mut ProbEngine,
@@ -563,7 +565,27 @@ impl ProbControlCore {
         if rtt_sample == 0 {
             return;
         }
-        let min_win = 20u32.saturating_mul(params.tick_scale);
+        let floor_20ms = 20u32.saturating_mul(params.tick_scale);
+        let dc_floor = if (params.tick_scale >> 2) > 0 {
+            params.tick_scale >> 2
+        } else {
+            1
+        };
+        let min_win = if rtt_base > 0 {
+            let two_rtt = rtt_base.saturating_mul(2);
+            let adaptive = if two_rtt < floor_20ms {
+                two_rtt
+            } else {
+                floor_20ms
+            };
+            if adaptive < dc_floor {
+                dc_floor
+            } else {
+                adaptive
+            }
+        } else {
+            floor_20ms
+        };
         let max_win = 50u32.saturating_mul(params.tick_scale);
         let mut win = if rtt_base > 0 { rtt_base >> 2 } else { min_win };
         if win < min_win {
@@ -578,6 +600,33 @@ impl ProbControlCore {
             e.rtt_env_curr = rtt_sample;
             e.rtt_env_win_ts32 = now32;
             e.flags |= FLAG_ENV_INIT;
+
+            let r0 = if rtt_base > 0 && rtt_base < rtt_sample {
+                rtt_base
+            } else {
+                rtt_sample
+            };
+            if params.tick_scale > 0
+                && r0 < 2u32.saturating_mul(params.tick_scale)
+                && e.beta_q16 == BETA_DEFAULT_Q16
+            {
+                let r0_ms_q16 = ((r0 as u64) << 16) / (params.tick_scale as u64);
+                let mut s_init_q16 = r0_ms_q16.saturating_mul(2);
+                if s_init_q16 < 16_384 {
+                    s_init_q16 = 16_384; // 0.25 ms floor
+                }
+                if s_init_q16 > (24u64 << 16) {
+                    s_init_q16 = 24u64 << 16;
+                }
+                let beta = (((LOGIT_46_SPAN_Q16 as u64) << 16) + (s_init_q16 >> 1)) / s_init_q16;
+                e.beta_q16 = if beta < 1 {
+                    1
+                } else if beta > (u32::MAX as u64) {
+                    u32::MAX
+                } else {
+                    beta as u32
+                };
+            }
         } else if now32.wrapping_sub(e.rtt_env_win_ts32) >= win {
             e.rtt_env_prev = e.rtt_env_curr;
             e.rtt_env_curr = rtt_sample;
@@ -841,7 +890,15 @@ impl ProbControlCore {
         } else if e.is_slow_start() {
             (GAIN_ONE_Q16 as u64, (GAIN_ONE_Q16 as u64) << 1)
         } else {
-            (GAIN_ONE_Q16 as u64, ((GAIN_ONE_Q16 as u64) * 5) / 4)
+            // Clean empty pipe (<2% loss, delay/total q <= 0.4): offset BudgetPacer's
+            // +0.5*jitter denominator pad so pacing tracks cwnd/srtt on jittery 5G/Wi-Fi.
+            let min_gain = if e.cong_q_delay <= Q_LOW_U16 && e.cong_q < Q_LOW_U16 && e.p_q16 < 1311
+            {
+                70_779u64 // 1.08x
+            } else {
+                GAIN_ONE_Q16 as u64
+            };
+            (min_gain, ((GAIN_ONE_Q16 as u64) * 5) / 4)
         };
         let clamped = if gain < g_min {
             g_min
@@ -913,7 +970,24 @@ impl ProbControlCore {
                 let w_safe = u64::from(e.cwnd.max(1));
                 let ratio_q32 = (u64::from(params.mss) << 32) / w_safe;
                 let sqrt_q16 = u64::from(isqrt_u64(ratio_q32));
-                let gain_q16 = (sqrt_q16 * mod_q16) >> 16;
+                let mut gain_q16 = (sqrt_q16 * mod_q16) >> 16;
+                let four_ms = 4u32.saturating_mul(params.tick_scale);
+                if params.tick_scale >= 100 && snap.srtt > 0 && snap.srtt < four_ms {
+                    // Flow-symmetric sub-4ms DC/LAN CA scaling preserves strict sqrt(mss/w)
+                    // concavity so smaller flows always grow faster than larger flows.
+                    let srtt = u64::from(snap.srtt);
+                    gain_q16 = (gain_q16 * srtt + 1100) / 2200;
+                    if gain_q16 == 0 && mod_q16 > 0 {
+                        gain_q16 = 1;
+                    }
+                } else if snap.srtt >= four_ms
+                    && e.cong_q < Q_LOW_U16
+                    && e.cong_q_ema < Q_LOW_U16
+                    && e.p_q16 < 2621
+                {
+                    // Empty-pipe step-off/recovery boost (1.5x) on high-BDP WAN.
+                    gain_q16 = gain_q16.saturating_add(gain_q16 >> 1);
+                }
                 let inc = (gain_q16 * u64::from(acked) + 32768) >> 16;
                 w = w.saturating_add(inc);
             }

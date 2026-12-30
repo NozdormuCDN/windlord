@@ -1222,7 +1222,7 @@ impl Stream {
                     self.flight = self.flight.saturating_sub(freed_bytes);
                     self.cc.on_pkt_free(freed_work);
                     self.lost_cnt = self.lost_cnt.saturating_add(marked);
-                    self.cc.record_outcomes(0, marked);
+                    self.cc.record_outcomes(0, 1);
                 }
 
                 self.timeout_count = self.timeout_count.saturating_add(1);
@@ -1624,7 +1624,7 @@ impl Stream {
 
         let mut echo = None;
         let in_window = !seq_lt(hdr.ack, self.snd_una) && !seq_gt(hdr.ack, self.snd_nxt);
-        if in_window && hdr.flags().is_pure_ack() && hdr.time_val != 0 {
+        if in_window && self.timeout_count == 0 && hdr.flags().is_pure_ack() && hdr.time_val != 0 {
             let now32 = now as u32;
             let sample = if seq_gt(now32, hdr.time_val) {
                 now32.wrapping_sub(hdr.time_val)

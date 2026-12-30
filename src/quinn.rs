@@ -562,7 +562,8 @@ impl Controller for WindlordProbController {
         if self.last_srtt_us > 0 {
             let bps =
                 (u128::from(self.engine.cwnd) * 8 * 1_000_000) / u128::from(self.last_srtt_us);
-            m.pacing_rate = Some(bps.min(u128::from(u64::MAX)) as u64);
+            let paced = (bps * u128::from(self.pacer.gain_q16.max(1))) >> 16;
+            m.pacing_rate = Some(paced.min(u128::from(u64::MAX)) as u64);
         }
         m
     }

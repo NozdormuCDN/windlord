@@ -8,7 +8,7 @@ repository = "https://github.com/NozdormuCDN/windlord"
 readme = "README.md"
 keywords = ["congestion-control", "quic", "networking", "no-std", "simd"]
 categories = ["network-programming", "no-std"]
-exclude = ["crates/**", "ebpf/**", "target/**"]
+exclude = ["crates/**", "target/**"]
 
 [lib]
 name = "windlord"
@@ -41,6 +41,10 @@ name = "differential"
 [[test]]
 name = "virtual_suite"
 required-features = ["std", "proto"]
+
+[[test]]
+name = "quinn_bbr_cubic"
+required-features = ["quinn"]
 
 [lints]
 workspace = true
